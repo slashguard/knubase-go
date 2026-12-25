@@ -9,7 +9,7 @@ Official zero-dependency Go SDK, authentication/authorization middleware, Edge F
 ## Install the Go SDK
 
 ```bash
-go get github.com/slashguard/knubase-go@v0.3.0
+go get github.com/slashguard/knubase-go@v0.3.1
 ```
 
 Zero external dependencies — pure Go standard library.
@@ -128,8 +128,8 @@ curl -fsSL https://github.com/slashguard/knubase-go/releases/latest/download/ins
 Pin a specific release or custom install directory:
 
 ```bash
-KNUBASE_VERSION=v0.3.0 KNUBASE_INSTALL_DIR="$HOME/.local/bin" \
-  curl -fsSL https://github.com/slashguard/knubase-go/releases/download/v0.3.0/install.sh | sh
+curl -fsSL https://github.com/slashguard/knubase-go/releases/download/v0.3.1/install.sh | \
+  KNUBASE_VERSION=v0.3.1 KNUBASE_INSTALL_DIR="$HOME/.local/bin" sh
 ```
 
 Verify installation:
