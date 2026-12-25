@@ -10,6 +10,19 @@ set -eu
 REPO="slashguard/knubase-go"
 VERSION="${KNUBASE_VERSION:-latest}"
 
+if [ "$VERSION" != "latest" ]; then
+  case "$VERSION" in
+    */*|*..*|*\?*|*#*|*[[:space:]]*)
+      echo "error: invalid KNUBASE_VERSION: ${VERSION} (expected 'latest' or semver vX.Y.Z)" >&2
+      exit 1
+      ;;
+  esac
+  if ! printf '%s\n' "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$'; then
+    echo "error: invalid KNUBASE_VERSION: ${VERSION} (expected 'latest' or semver vX.Y.Z)" >&2
+    exit 1
+  fi
+fi
+
 uname_s="$(uname -s | tr '[:upper:]' '[:lower:]')"
 case "$uname_s" in
   darwin) OS="darwin" ;;
@@ -38,7 +51,12 @@ else
 fi
 
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT INT TERM
+cleanup() {
+  rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 
 echo "Downloading ${ASSET} from ${BASE_URL}..."
 curl -fsSL "${BASE_URL}/${ASSET}" -o "${TMP_DIR}/${ASSET}"

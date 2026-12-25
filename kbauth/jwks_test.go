@@ -9,6 +9,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -208,14 +209,39 @@ func TestJWKSVerifier_RejectsInvalidTokens(t *testing.T) {
 		t.Fatalf("expected ErrInvalidToken for app_user owner role, got %v", err)
 	}
 
-	// 6. Tampered signature
+	// 6. Tampered signature (deterministically flip an interior signature byte)
 	goodTok := signTestJWT(t, priv, JWTHeader{Alg: "EdDSA", Typ: "JWT", KID: "kid-static"}, base)
-	tampered := goodTok[:len(goodTok)-1] + "A"
-	if tampered == goodTok {
-		tampered = goodTok[:len(goodTok)-1] + "B"
+	parts := strings.Split(goodTok, ".")
+	if len(parts) != 3 {
+		t.Fatalf("expected 3 JWT segments, got %d", len(parts))
 	}
+	sigBytes, err := base64.RawURLEncoding.Strict().DecodeString(parts[2])
+	if err != nil || len(sigBytes) != ed25519.SignatureSize {
+		t.Fatalf("decode canonical signature: err=%v len=%d", err, len(sigBytes))
+	}
+	sigBytes[17] ^= 0xff
+	tampered := parts[0] + "." + parts[1] + "." + base64.RawURLEncoding.EncodeToString(sigBytes)
 	if _, err := verifier.VerifyToken(context.Background(), tampered); !errors.Is(err, ErrInvalidToken) {
 		t.Fatalf("expected ErrInvalidToken for tampered signature, got %v", err)
+	}
+
+	// 7. Non-canonical trailing padding bits in Ed25519 signature (strict base64url malleability defense).
+	// A 64-byte signature encodes to 86 base64url chars (86*6 = 516 bits), leaving 4 unused trailing bits
+	// in the final char. Flipping bit 0 of that char produces a non-canonical encoding of the exact same
+	// 64 bytes that lenient decoders accept, but Strict() MUST reject with ErrInvalidToken.
+	const b64urlAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+	lastChar := parts[2][len(parts[2])-1]
+	idx := strings.IndexByte(b64urlAlphabet, lastChar)
+	if idx < 0 {
+		t.Fatalf("unexpected base64url char %q", lastChar)
+	}
+	malleatedSig := parts[2][:len(parts[2])-1] + string(b64urlAlphabet[idx^0x01])
+	if malleatedSig == parts[2] {
+		t.Fatal("failed to construct distinct non-canonical signature encoding")
+	}
+	malleatedTok := parts[0] + "." + parts[1] + "." + malleatedSig
+	if _, err := verifier.VerifyToken(context.Background(), malleatedTok); !errors.Is(err, ErrInvalidToken) {
+		t.Fatalf("expected ErrInvalidToken for non-canonical trailing-bit signature, got %v", err)
 	}
 }
 

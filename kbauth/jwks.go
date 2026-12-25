@@ -241,7 +241,7 @@ func parseEd25519JWKS(jwks JWKSResponse) (map[string]ed25519.PublicKey, error) {
 		if kid == "" {
 			continue
 		}
-		raw, err := base64.RawURLEncoding.DecodeString(strings.TrimSpace(k.X))
+		raw, err := base64.RawURLEncoding.Strict().DecodeString(strings.TrimSpace(k.X))
 		if err != nil || len(raw) != ed25519.PublicKeySize {
 			continue
 		}
@@ -365,7 +365,7 @@ func (v *JWKSVerifier) VerifyToken(ctx context.Context, rawToken string) (*JWTCl
 		return nil, fmt.Errorf("%w: malformed compact jws", ErrInvalidToken)
 	}
 
-	hdrBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
+	hdrBytes, err := base64.RawURLEncoding.Strict().DecodeString(parts[0])
 	if err != nil {
 		return nil, fmt.Errorf("%w: decode header", ErrInvalidToken)
 	}
@@ -388,7 +388,7 @@ func (v *JWKSVerifier) VerifyToken(ctx context.Context, rawToken string) (*JWTCl
 		return nil, err
 	}
 
-	sigBytes, err := base64.RawURLEncoding.DecodeString(parts[2])
+	sigBytes, err := base64.RawURLEncoding.Strict().DecodeString(parts[2])
 	if err != nil || len(sigBytes) != ed25519.SignatureSize {
 		return nil, fmt.Errorf("%w: invalid signature encoding", ErrInvalidToken)
 	}
@@ -398,7 +398,7 @@ func (v *JWKSVerifier) VerifyToken(ctx context.Context, rawToken string) (*JWTCl
 		return nil, fmt.Errorf("%w: signature verification failed", ErrInvalidToken)
 	}
 
-	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
+	payloadBytes, err := base64.RawURLEncoding.Strict().DecodeString(parts[1])
 	if err != nil {
 		return nil, fmt.Errorf("%w: decode payload", ErrInvalidToken)
 	}
