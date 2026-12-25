@@ -1,0 +1,857 @@
+package knubase
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha1"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	// SyncNamespaceUUID is the fixed RFC 4122 UUIDv5 namespace used by both the Go
+	// and TypeScript KnuBase SDKs so offline devices scanning the same natural key
+	// converge on the exact same deterministic record UUID.
+	SyncNamespaceUUID = "9f2c6a10-4b8e-4c7d-9a1b-3e5f7c2d8a41"
+
+	// MaxSyncPushBatchSize is the maximum number of mutations sent per POST /v1/sync/push request.
+	MaxSyncPushBatchSize = 200
+
+	// DefaultSyncPullLimit is the default page size for GET /v1/sync/pull.
+	DefaultSyncPullLimit = 100
+
+	// MaxSyncPullLimit is the maximum page size for GET /v1/sync/pull.
+	MaxSyncPullLimit = 500
+)
+
+var (
+	syncNamespaceBytes = [16]byte{
+		0x9f, 0x2c, 0x6a, 0x10,
+		0x4b, 0x8e, 0x4c, 0x7d,
+		0x9a, 0x1b, 0x3e, 0x5f,
+		0x7c, 0x2d, 0x8a, 0x41,
+	}
+
+	// ErrInvalidSQLCipherKey is returned when a SQLCipher raw DEK is not 32 non-zero bytes.
+	ErrInvalidSQLCipherKey = errors.New("knubaseclient: SQLCipher DEK must be exactly 32 non-zero bytes")
+
+	// ErrInvalidSQLCipherPath is returned when a SQLCipher target database path is empty or unsafe.
+	ErrInvalidSQLCipherPath = errors.New("knubaseclient: invalid SQLCipher file path")
+
+	// ErrResyncRequired is returned (wrapped by *ResyncRequiredError) when GET /v1/sync/pull returns HTTP 410 Gone
+	// and no OnResyncRequired shadow-snapshot callback is configured.
+	ErrResyncRequired = errors.New("knubaseclient: sync cursor expired; full resync required")
+)
+
+// ResyncRequiredError represents an HTTP 410 Gone response from GET /v1/sync/pull.
+type ResyncRequiredError struct {
+	MinValidCursorXID int64
+}
+
+func (e *ResyncRequiredError) Error() string {
+	return fmt.Sprintf("knubaseclient: resync_required (min_valid_cursor_xid=%d)", e.MinValidCursorXID)
+}
+
+func (e *ResyncRequiredError) Unwrap() error {
+	return ErrResyncRequired
+}
+
+// DeterministicRecordID computes an RFC 4122 UUIDv5 (SHA-1) from the KnuBase sync namespace
+// and "<tenantID>|<tableName>|<normalizedKey>". Offline RFID tool cabinets and mobile devices
+// scanning the same natural key (e.g. "EPC-9901") automatically converge on the exact same UUID.
+func DeterministicRecordID(tenantID, tableName, naturalKey string) string {
+	normTenant := strings.ToLower(strings.TrimSpace(tenantID))
+	normTable := strings.ToLower(strings.TrimSpace(tableName))
+	normKey := strings.ToLower(strings.TrimSpace(naturalKey))
+
+	h := sha1.New()
+	_, _ = h.Write(syncNamespaceBytes[:])
+	_, _ = io.WriteString(h, normTenant)
+	_, _ = io.WriteString(h, "|")
+	_, _ = io.WriteString(h, normTable)
+	_, _ = io.WriteString(h, "|")
+	_, _ = io.WriteString(h, normKey)
+	sum := h.Sum(nil)
+
+	var u [16]byte
+	copy(u[:], sum[:16])
+	// RFC 4122 version 5 (SHA-1) and variant 1 (10xxxxxx).
+	u[6] = (u[6] & 0x0f) | 0x50
+	u[8] = (u[8] & 0x3f) | 0x80
+
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
+		u[0:4], u[4:6], u[6:8], u[8:10], u[10:16],
+	)
+}
+
+func validateDEK32(dek32Bytes []byte) (string, error) {
+	if len(dek32Bytes) != 32 {
+		return "", fmt.Errorf("%w: got %d bytes", ErrInvalidSQLCipherKey, len(dek32Bytes))
+	}
+	var nonZero byte
+	for _, b := range dek32Bytes {
+		nonZero |= b
+	}
+	if nonZero == 0 {
+		return "", fmt.Errorf("%w: all-zero key rejected", ErrInvalidSQLCipherKey)
+	}
+	return hex.EncodeToString(dek32Bytes), nil
+}
+
+// FormatSQLCipherRawKey validates a 32-byte (256-bit) raw DEK and emits a zero-PBKDF2
+// SQLCipher raw-key PRAGMA suitable for keys wrapped by Android Keystore or Linux TPM 2.0.
+func FormatSQLCipherRawKey(dek32Bytes []byte) (string, error) {
+	hexKey, err := validateDEK32(dek32Bytes)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf(`PRAGMA key = "x'%s'";`, hexKey), nil
+}
+
+// SQLCipherInitPragmas returns the ordered SQLCipher AES-256 initialization pragmas
+// for crash-safe WAL mode with full durability and foreign-key enforcement.
+func SQLCipherInitPragmas(dek32Bytes []byte) ([]string, error) {
+	keyPragma, err := FormatSQLCipherRawKey(dek32Bytes)
+	if err != nil {
+		return nil, err
+	}
+	return []string{
+		keyPragma,
+		"PRAGMA cipher_compatibility = 4;",
+		"PRAGMA journal_mode = WAL;",
+		"PRAGMA synchronous = FULL;",
+		"PRAGMA foreign_keys = ON;",
+	}, nil
+}
+
+// SQLCipherCrashSafeRotateSQL emits a power-loss-safe SQLCipher key rotation script using
+// ATTACH DATABASE + sqlcipher_export('rekeyed') + DETACH DATABASE, explicitly avoiding
+// in-place PRAGMA rekey which can corrupt the database on power loss.
+func SQLCipherCrashSafeRotateSQL(newFilePath string, newDEK32Bytes []byte) (string, error) {
+	trimmedPath := strings.TrimSpace(newFilePath)
+	if trimmedPath == "" || hasControlChars(trimmedPath) {
+		return "", fmt.Errorf("%w: %q", ErrInvalidSQLCipherPath, newFilePath)
+	}
+	hexKey, err := validateDEK32(newDEK32Bytes)
+	if err != nil {
+		return "", err
+	}
+	escapedPath := strings.ReplaceAll(trimmedPath, "'", "''")
+	return strings.Join([]string{
+		fmt.Sprintf(`ATTACH DATABASE '%s' AS rekeyed KEY "x'%s'";`, escapedPath, hexKey),
+		"SELECT sqlcipher_export('rekeyed');",
+		"DETACH DATABASE rekeyed;",
+	}, "\n"), nil
+}
+
+// SyncMutation is a single offline client mutation sent in POST /v1/sync/push.
+type SyncMutation struct {
+	MutationID   string          `json:"mutation_id"`
+	Table        string          `json:"table"`
+	RecordID     string          `json:"record_id"`
+	NaturalKey   string          `json:"natural_key,omitempty"`
+	Op           string          `json:"op"`
+	RecordStatus string          `json:"record_status,omitempty"`
+	ObservedAt   string          `json:"observed_at"`
+	EventMonoMs  int64           `json:"event_mono_ms"`
+	DeviceSeq    int64           `json:"device_seq"`
+	Payload      json.RawMessage `json:"payload"`
+}
+
+// SyncPushRequest is the wire payload for POST /v1/sync/push.
+type SyncPushRequest struct {
+	DeviceID     string         `json:"device_id"`
+	DeviceBootID string         `json:"device_boot_id"`
+	DeviceNow    string         `json:"device_now"`
+	DeviceMonoMs int64          `json:"device_mono_ms"`
+	SameBoot     bool           `json:"same_boot"`
+	Mutations    []SyncMutation `json:"mutations"`
+}
+
+// SyncPushResult is the per-mutation outcome returned by POST /v1/sync/push.
+type SyncPushResult struct {
+	MutationID         string `json:"mutation_id"`
+	Status             string `json:"status"`
+	CanonicalID        string `json:"canonical_id,omitempty"`
+	RevisionID         int64  `json:"revision_id,omitempty"`
+	ClockSkewCorrected bool   `json:"clock_skew_corrected"`
+}
+
+// SyncPushResponse is the response envelope from POST /v1/sync/push.
+type SyncPushResponse struct {
+	Results   []SyncPushResult `json:"results"`
+	ServerNow string           `json:"server_now"`
+}
+
+// SyncChange is a single replicated change returned by GET /v1/sync/pull.
+type SyncChange struct {
+	RevisionID          int64           `json:"revision_id"`
+	TxID                int64           `json:"tx_id"`
+	TableName           string          `json:"table_name"`
+	RecordID            string          `json:"record_id"`
+	NaturalKey          string          `json:"natural_key,omitempty"`
+	Op                  string          `json:"op"`
+	RecordStatus        string          `json:"record_status"`
+	ObservedAt          string          `json:"observed_at"`
+	EffectiveObservedAt string          `json:"effective_observed_at,omitempty"`
+	ClockSkewCorrected  bool            `json:"clock_skew_corrected,omitempty"`
+	SourceDeviceID      string          `json:"source_device_id,omitempty"`
+	DeviceSeq           int64           `json:"device_seq,omitempty"`
+	Payload             json.RawMessage `json:"payload"`
+	CreatedAt           string          `json:"created_at,omitempty"`
+}
+
+// SyncCursor tracks the MVCC-safe (tx_id, revision_id) pull watermark.
+type SyncCursor struct {
+	CursorXID int64 `json:"cursor_xid"`
+	CursorRev int64 `json:"cursor_rev"`
+}
+
+// SyncPullOptions configures GET /v1/sync/pull query parameters.
+type SyncPullOptions struct {
+	CursorXID int64
+	CursorRev int64
+	Table     string
+	Limit     int
+}
+
+// SyncPullResponse is the 200 OK response envelope from GET /v1/sync/pull.
+type SyncPullResponse struct {
+	Changes       []SyncChange `json:"changes"`
+	NextCursorXID int64        `json:"next_cursor_xid"`
+	NextCursorRev int64        `json:"next_cursor_rev"`
+	SafeXMin      int64        `json:"safe_xmin"`
+	HasMore       bool         `json:"has_more"`
+}
+
+// SyncSnapshot represents a full shadow-table snapshot returned by an OnResyncRequired callback.
+type SyncSnapshot struct {
+	Changes []SyncChange
+	Cursor  SyncCursor
+}
+
+// SyncReport summarizes the work completed during a single OfflineSyncClient.SyncOnce call.
+type SyncReport struct {
+	Pushed         int
+	Applied        int
+	AlreadyApplied int
+	Merged         int
+	Rejected       int
+	Pulled         int
+	Resynced       bool
+	SafeXMin       int64
+	Cursor         SyncCursor
+}
+
+// PushSync sends a batch of offline mutations to POST /v1/sync/push.
+func (c *Client) PushSync(ctx context.Context, reqBody SyncPushRequest) (*SyncPushResponse, error) {
+	if err := c.validateBase(); err != nil {
+		return nil, err
+	}
+	if len(reqBody.Mutations) > MaxSyncPushBatchSize {
+		return nil, fmt.Errorf("%w: sync push batch exceeds %d mutations", ErrInvalidConfig, MaxSyncPushBatchSize)
+	}
+	for i := range reqBody.Mutations {
+		if len(bytes.TrimSpace(reqBody.Mutations[i].Payload)) == 0 {
+			reqBody.Mutations[i].Payload = json.RawMessage(`{}`)
+		}
+	}
+
+	encoded, err := json.Marshal(reqBody)
+	if err != nil {
+		return nil, fmt.Errorf("marshal sync push request: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/v1/sync/push", bytes.NewReader(encoded))
+	if err != nil {
+		return nil, fmt.Errorf("build sync push request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if err := c.applyHeaders(req); err != nil {
+		return nil, err
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return nil, fmt.Errorf("read sync push response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, decodeAPIError(resp.StatusCode, body)
+	}
+
+	var out SyncPushResponse
+	if err := json.Unmarshal(body, &out); err != nil {
+		return nil, fmt.Errorf("decode sync push response: %w", err)
+	}
+	return &out, nil
+}
+
+// PullSync fetches MVCC-ordered delta changes from GET /v1/sync/pull.
+// On HTTP 410 Gone (resync_required), it returns a *ResyncRequiredError wrapping ErrResyncRequired.
+func (c *Client) PullSync(ctx context.Context, opts SyncPullOptions) (*SyncPullResponse, error) {
+	if err := c.validateBase(); err != nil {
+		return nil, err
+	}
+	if opts.CursorXID < 0 || opts.CursorRev < 0 {
+		return nil, fmt.Errorf("%w: negative sync cursor", ErrInvalidConfig)
+	}
+
+	q := url.Values{}
+	q.Set("cursor_xid", strconv.FormatInt(opts.CursorXID, 10))
+	q.Set("cursor_rev", strconv.FormatInt(opts.CursorRev, 10))
+	if table := strings.TrimSpace(opts.Table); table != "" {
+		safeTable, err := validateSegment("table", table)
+		if err != nil {
+			return nil, err
+		}
+		q.Set("table", safeTable)
+	}
+	if opts.Limit > 0 {
+		limit := opts.Limit
+		if limit > MaxSyncPullLimit {
+			limit = MaxSyncPullLimit
+		}
+		q.Set("limit", strconv.Itoa(limit))
+	}
+
+	endpoint := fmt.Sprintf("%s/v1/sync/pull?%s", c.baseURL, q.Encode())
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, fmt.Errorf("build sync pull request: %w", err)
+	}
+	if err := c.applyHeaders(req); err != nil {
+		return nil, err
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	if err != nil {
+		return nil, fmt.Errorf("read sync pull response: %w", err)
+	}
+
+	if resp.StatusCode == http.StatusGone {
+		var gone struct {
+			Error             string `json:"error"`
+			MinValidCursorXID int64  `json:"min_valid_cursor_xid"`
+		}
+		_ = json.Unmarshal(body, &gone)
+		return nil, &ResyncRequiredError{MinValidCursorXID: gone.MinValidCursorXID}
+	}
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, decodeAPIError(resp.StatusCode, body)
+	}
+
+	var out SyncPullResponse
+	if err := json.Unmarshal(body, &out); err != nil {
+		return nil, fmt.Errorf("decode sync pull response: %w", err)
+	}
+	return &out, nil
+}
+
+// LocalSyncStore abstracts local encrypted storage (e.g. SQLCipher on Android/Linux edge devices)
+// for OfflineSyncClient.
+type LocalSyncStore interface {
+	GetCursor(ctx context.Context) (SyncCursor, error)
+	SaveCursor(ctx context.Context, cursor SyncCursor) error
+	EnqueueMutation(ctx context.Context, m SyncMutation) error
+	PendingMutations(ctx context.Context, limit int) ([]SyncMutation, error)
+	MarkApplied(ctx context.Context, mutationID string, res SyncPushResult) error
+	RemapCanonicalID(ctx context.Context, table, oldRecordID, canonicalID string) error
+	ApplyRemoteChanges(ctx context.Context, changes []SyncChange) error
+	SwapShadowSnapshot(ctx context.Context, snapshot []SyncChange, cursor SyncCursor) error
+}
+
+// OfflineSyncOptions configures OfflineSyncClient.
+type OfflineSyncOptions struct {
+	DeviceID      string
+	DeviceBootID  string
+	SameBoot      *bool
+	Table         string
+	PushBatchSize int
+	PullLimit     int
+	Now           func() time.Time
+	MonoMs        func() int64
+	// OnResyncRequired is invoked after draining any remaining local outbox when
+	// GET /v1/sync/pull returns HTTP 410 Gone (resync_required).
+	OnResyncRequired func(ctx context.Context, minValidCursorXID int64) (SyncSnapshot, error)
+}
+
+// OfflineSyncClient orchestrates offline-first push/pull synchronization against KnuBase.
+type OfflineSyncClient struct {
+	client        *Client
+	store         LocalSyncStore
+	deviceID      string
+	deviceBootID  string
+	sameBoot      bool
+	table         string
+	pushBatchSize int
+	pullLimit     int
+	nowFn         func() time.Time
+	monoMsFn      func() int64
+	onResync      func(ctx context.Context, minValidCursorXID int64) (SyncSnapshot, error)
+
+	startedAt time.Time
+	deviceSeq atomic.Int64
+}
+
+// NewOfflineSyncClient constructs an OfflineSyncClient backed by client and store.
+func NewOfflineSyncClient(client *Client, store LocalSyncStore, opts OfflineSyncOptions) (*OfflineSyncClient, error) {
+	if client == nil {
+		return nil, fmt.Errorf("%w: client is nil", ErrInvalidConfig)
+	}
+	if store == nil {
+		return nil, fmt.Errorf("%w: local sync store is nil", ErrInvalidConfig)
+	}
+	deviceID := strings.TrimSpace(opts.DeviceID)
+	if deviceID == "" {
+		return nil, fmt.Errorf("%w: device_id is required", ErrInvalidConfig)
+	}
+	bootID := strings.TrimSpace(opts.DeviceBootID)
+	if bootID == "" {
+		bootID = "boot-1"
+	}
+	sameBoot := true
+	if opts.SameBoot != nil {
+		sameBoot = *opts.SameBoot
+	}
+	batchSize := opts.PushBatchSize
+	if batchSize <= 0 || batchSize > MaxSyncPushBatchSize {
+		batchSize = MaxSyncPushBatchSize
+	}
+	pullLimit := opts.PullLimit
+	if pullLimit <= 0 {
+		pullLimit = DefaultSyncPullLimit
+	} else if pullLimit > MaxSyncPullLimit {
+		pullLimit = MaxSyncPullLimit
+	}
+
+	startedAt := time.Now()
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = func() time.Time { return time.Now().UTC() }
+	}
+	monoMsFn := opts.MonoMs
+	if monoMsFn == nil {
+		monoMsFn = func() int64 { return time.Since(startedAt).Milliseconds() }
+	}
+
+	return &OfflineSyncClient{
+		client:        client,
+		store:         store,
+		deviceID:      deviceID,
+		deviceBootID:  bootID,
+		sameBoot:      sameBoot,
+		table:         strings.TrimSpace(opts.Table),
+		pushBatchSize: batchSize,
+		pullLimit:     pullLimit,
+		nowFn:         nowFn,
+		monoMsFn:      monoMsFn,
+		onResync:      opts.OnResyncRequired,
+		startedAt:     startedAt,
+	}, nil
+}
+
+// EnqueueLocalMutation populates missing timestamp/monotonic/sequence fields and
+// persists the mutation in the local outbox.
+func (s *OfflineSyncClient) EnqueueLocalMutation(ctx context.Context, m SyncMutation) error {
+	if strings.TrimSpace(m.ObservedAt) == "" {
+		m.ObservedAt = s.nowFn().UTC().Format(time.RFC3339Nano)
+	}
+	if m.EventMonoMs == 0 {
+		m.EventMonoMs = s.monoMsFn()
+	}
+	if m.DeviceSeq == 0 {
+		m.DeviceSeq = s.deviceSeq.Add(1)
+	}
+	if len(bytes.TrimSpace(m.Payload)) == 0 {
+		m.Payload = json.RawMessage(`{}`)
+	}
+	return s.store.EnqueueMutation(ctx, m)
+}
+
+func (s *OfflineSyncClient) drainOutbox(ctx context.Context, report *SyncReport) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		batch, err := s.store.PendingMutations(ctx, s.pushBatchSize)
+		if err != nil {
+			return fmt.Errorf("read pending mutations: %w", err)
+		}
+		if len(batch) == 0 {
+			return nil
+		}
+		if len(batch) > MaxSyncPushBatchSize {
+			batch = batch[:MaxSyncPushBatchSize]
+		}
+
+		byID := make(map[string]SyncMutation, len(batch))
+		for _, m := range batch {
+			byID[m.MutationID] = m
+		}
+
+		pushResp, err := s.client.PushSync(ctx, SyncPushRequest{
+			DeviceID:     s.deviceID,
+			DeviceBootID: s.deviceBootID,
+			DeviceNow:    s.nowFn().UTC().Format(time.RFC3339Nano),
+			DeviceMonoMs: s.monoMsFn(),
+			SameBoot:     s.sameBoot,
+			Mutations:    batch,
+		})
+		if err != nil {
+			return err
+		}
+		if len(pushResp.Results) == 0 {
+			return errors.New("knubaseclient: sync push returned empty results for non-empty batch")
+		}
+
+		for _, res := range pushResp.Results {
+			report.Pushed++
+			switch res.Status {
+			case "applied":
+				report.Applied++
+			case "already_applied":
+				report.AlreadyApplied++
+			case "merged_into_canonical":
+				report.Merged++
+				if m, ok := byID[res.MutationID]; ok && res.CanonicalID != "" && m.RecordID != res.CanonicalID {
+					if err := s.store.RemapCanonicalID(ctx, m.Table, m.RecordID, res.CanonicalID); err != nil {
+						return fmt.Errorf("remap canonical id %s -> %s: %w", m.RecordID, res.CanonicalID, err)
+					}
+				}
+			default:
+				if strings.HasPrefix(res.Status, "rejected_") || res.Status == "stale_event_rejected" {
+					report.Rejected++
+				}
+			}
+
+			if err := s.store.MarkApplied(ctx, res.MutationID, res); err != nil {
+				return fmt.Errorf("mark mutation %s applied: %w", res.MutationID, err)
+			}
+		}
+	}
+}
+
+// SyncOnce executes one full offline-first synchronization cycle:
+//  1. Drains pending local mutations in batches of <=200 via POST /v1/sync/push,
+//     handling merged_into_canonical via RemapCanonicalID and already_applied idempotently.
+//  2. Pulls MVCC-ordered deltas via GET /v1/sync/pull until has_more is false.
+//  3. On HTTP 410 Gone (resync_required): drains any remaining local outbox first so zero
+//     offline scans are lost, then invokes OnResyncRequired and SwapShadowSnapshot.
+func (s *OfflineSyncClient) SyncOnce(ctx context.Context) (*SyncReport, error) {
+	report := &SyncReport{}
+
+	// Phase 1: Drain local outbox in batches of <=200.
+	if err := s.drainOutbox(ctx, report); err != nil {
+		return report, err
+	}
+
+	// Phase 2: Pull remote deltas using the MVCC-safe (cursor_xid, cursor_rev) watermark.
+	cursor, err := s.store.GetCursor(ctx)
+	if err != nil {
+		return report, fmt.Errorf("get sync cursor: %w", err)
+	}
+	report.Cursor = cursor
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return report, err
+		}
+
+		pullResp, err := s.client.PullSync(ctx, SyncPullOptions{
+			CursorXID: cursor.CursorXID,
+			CursorRev: cursor.CursorRev,
+			Table:     s.table,
+			Limit:     s.pullLimit,
+		})
+		if err != nil {
+			var resyncErr *ResyncRequiredError
+			if errors.As(err, &resyncErr) {
+				// Phase 3: 410 Gone — drain any remaining local outbox BEFORE replacing local state!
+				if drainErr := s.drainOutbox(ctx, report); drainErr != nil {
+					return report, fmt.Errorf("drain outbox before shadow resync: %w", drainErr)
+				}
+				if s.onResync == nil {
+					return report, resyncErr
+				}
+				snap, resyncCbErr := s.onResync(ctx, resyncErr.MinValidCursorXID)
+				if resyncCbErr != nil {
+					return report, fmt.Errorf("shadow snapshot callback: %w", resyncCbErr)
+				}
+				if swapErr := s.store.SwapShadowSnapshot(ctx, snap.Changes, snap.Cursor); swapErr != nil {
+					return report, fmt.Errorf("swap shadow snapshot: %w", swapErr)
+				}
+				report.Resynced = true
+				report.Cursor = snap.Cursor
+				return report, nil
+			}
+			return report, err
+		}
+
+		if len(pullResp.Changes) > 0 {
+			if err := s.store.ApplyRemoteChanges(ctx, pullResp.Changes); err != nil {
+				return report, fmt.Errorf("apply remote changes: %w", err)
+			}
+			report.Pulled += len(pullResp.Changes)
+		}
+
+		cursor = SyncCursor{
+			CursorXID: pullResp.NextCursorXID,
+			CursorRev: pullResp.NextCursorRev,
+		}
+		if err := s.store.SaveCursor(ctx, cursor); err != nil {
+			return report, fmt.Errorf("save sync cursor: %w", err)
+		}
+		report.Cursor = cursor
+		report.SafeXMin = pullResp.SafeXMin
+
+		if !pullResp.HasMore {
+			break
+		}
+	}
+
+	return report, nil
+}
+
+// LocalRecord represents a locally materialized row inside MemorySyncStore.
+type LocalRecord struct {
+	Table        string
+	RecordID     string
+	NaturalKey   string
+	RecordStatus string
+	Payload      json.RawMessage
+	RevisionID   int64
+	TxID         int64
+}
+
+// MemorySyncStore is a concurrency-safe in-memory reference implementation of LocalSyncStore
+// intended for tests and lightweight clients.
+type MemorySyncStore struct {
+	mu      sync.RWMutex
+	cursor  SyncCursor
+	outbox  []SyncMutation
+	applied map[string]SyncPushResult
+	records map[string]map[string]LocalRecord // table -> recordID -> LocalRecord
+	remaps  map[string]string                 // "table:oldID" -> canonicalID
+}
+
+// NewMemorySyncStore constructs an empty MemorySyncStore.
+func NewMemorySyncStore() *MemorySyncStore {
+	return &MemorySyncStore{
+		applied: make(map[string]SyncPushResult),
+		records: make(map[string]map[string]LocalRecord),
+		remaps:  make(map[string]string),
+	}
+}
+
+func (m *MemorySyncStore) GetCursor(_ context.Context) (SyncCursor, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.cursor, nil
+}
+
+func (m *MemorySyncStore) SaveCursor(_ context.Context, cursor SyncCursor) error {
+	m.mu.Lock()
+	m.cursor = cursor
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *MemorySyncStore) EnqueueMutation(_ context.Context, mut SyncMutation) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if _, done := m.applied[mut.MutationID]; done {
+		return nil
+	}
+	for _, existing := range m.outbox {
+		if existing.MutationID == mut.MutationID {
+			return nil
+		}
+	}
+
+	cp := mut
+	cp.Payload = append(json.RawMessage(nil), mut.Payload...)
+	m.outbox = append(m.outbox, cp)
+
+	// Optimistically materialize local write in the local table map.
+	tbl := m.records[mut.Table]
+	if tbl == nil {
+		tbl = make(map[string]LocalRecord)
+		m.records[mut.Table] = tbl
+	}
+	status := mut.RecordStatus
+	if status == "" {
+		if mut.Op == "delete" {
+			status = "deleted"
+		} else {
+			status = "active"
+		}
+	}
+	tbl[mut.RecordID] = LocalRecord{
+		Table:        mut.Table,
+		RecordID:     mut.RecordID,
+		NaturalKey:   mut.NaturalKey,
+		RecordStatus: status,
+		Payload:      append(json.RawMessage(nil), mut.Payload...),
+	}
+	return nil
+}
+
+func (m *MemorySyncStore) PendingMutations(_ context.Context, limit int) ([]SyncMutation, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	n := len(m.outbox)
+	if limit > 0 && limit < n {
+		n = limit
+	}
+	out := make([]SyncMutation, n)
+	for i := 0; i < n; i++ {
+		out[i] = m.outbox[i]
+		out[i].Payload = append(json.RawMessage(nil), m.outbox[i].Payload...)
+	}
+	return out, nil
+}
+
+func (m *MemorySyncStore) MarkApplied(_ context.Context, mutationID string, res SyncPushResult) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.applied[mutationID] = res
+	filtered := m.outbox[:0]
+	for _, item := range m.outbox {
+		if item.MutationID != mutationID {
+			filtered = append(filtered, item)
+		}
+	}
+	m.outbox = filtered
+	return nil
+}
+
+func (m *MemorySyncStore) RemapCanonicalID(_ context.Context, table, oldRecordID, canonicalID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if oldRecordID == canonicalID || oldRecordID == "" || canonicalID == "" {
+		return nil
+	}
+	m.remaps[table+":"+oldRecordID] = canonicalID
+
+	if tbl := m.records[table]; tbl != nil {
+		if rec, ok := tbl[oldRecordID]; ok {
+			rec.RecordID = canonicalID
+			tbl[canonicalID] = rec
+			delete(tbl, oldRecordID)
+		}
+	}
+	// Also remap any still-pending outbox mutations referencing the old provisional PK.
+	for i := range m.outbox {
+		if m.outbox[i].Table == table && m.outbox[i].RecordID == oldRecordID {
+			m.outbox[i].RecordID = canonicalID
+		}
+	}
+	return nil
+}
+
+func (m *MemorySyncStore) ApplyRemoteChanges(_ context.Context, changes []SyncChange) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	for _, ch := range changes {
+		tbl := m.records[ch.TableName]
+		if tbl == nil {
+			tbl = make(map[string]LocalRecord)
+			m.records[ch.TableName] = tbl
+		}
+		tbl[ch.RecordID] = LocalRecord{
+			Table:        ch.TableName,
+			RecordID:     ch.RecordID,
+			NaturalKey:   ch.NaturalKey,
+			RecordStatus: ch.RecordStatus,
+			Payload:      append(json.RawMessage(nil), ch.Payload...),
+			RevisionID:   ch.RevisionID,
+			TxID:         ch.TxID,
+		}
+	}
+	return nil
+}
+
+func (m *MemorySyncStore) SwapShadowSnapshot(_ context.Context, snapshot []SyncChange, cursor SyncCursor) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	fresh := make(map[string]map[string]LocalRecord)
+	for _, ch := range snapshot {
+		tbl := fresh[ch.TableName]
+		if tbl == nil {
+			tbl = make(map[string]LocalRecord)
+			fresh[ch.TableName] = tbl
+		}
+		tbl[ch.RecordID] = LocalRecord{
+			Table:        ch.TableName,
+			RecordID:     ch.RecordID,
+			NaturalKey:   ch.NaturalKey,
+			RecordStatus: ch.RecordStatus,
+			Payload:      append(json.RawMessage(nil), ch.Payload...),
+			RevisionID:   ch.RevisionID,
+			TxID:         ch.TxID,
+		}
+	}
+	m.records = fresh
+	m.cursor = cursor
+	return nil
+}
+
+// Record returns the locally materialized record for (table, recordID), if present.
+func (m *MemorySyncStore) Record(table, recordID string) (LocalRecord, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	tbl := m.records[table]
+	if tbl == nil {
+		return LocalRecord{}, false
+	}
+	rec, ok := tbl[recordID]
+	if !ok {
+		return LocalRecord{}, false
+	}
+	rec.Payload = append(json.RawMessage(nil), rec.Payload...)
+	return rec, true
+}
+
+// PendingCount returns the number of mutations currently waiting in the local outbox.
+func (m *MemorySyncStore) PendingCount() int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return len(m.outbox)
+}
+
+// AppliedResult returns the recorded SyncPushResult for mutationID, if applied.
+func (m *MemorySyncStore) AppliedResult(mutationID string) (SyncPushResult, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	res, ok := m.applied[mutationID]
+	return res, ok
+}
