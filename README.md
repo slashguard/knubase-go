@@ -1,8 +1,8 @@
 # KnuBase Go SDK & CLI (`knubase-go`)
 
-Official zero-dependency Go SDK, authentication/authorization middleware, Edge Function WASM SDK, and prebuilt CLI releases for **KnuBase**.
+Official zero-dependency Go SDK, authentication/authorization middleware, Edge Function WASM SDK, and prebuilt CLI releases for **[KnuBase](https://knubase.com)**.
 
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE) · [Documentation](https://docs.knubase.com) · [KnuBase Platform](https://knubase.com)
 
 ---
 
@@ -47,7 +47,7 @@ type OrderSummary struct {
 
 func main() {
 	client := knubase.New(
-		os.Getenv("KNUBASE_URL"),     // e.g. https://dev.knubase.com
+		os.Getenv("KNUBASE_URL"),     // e.g. https://knubase.com
 		os.Getenv("KNUBASE_PUB_KEY"), // kb_pub_* or kb_sec_*
 		knubase.WithTenantSlug(os.Getenv("KNUBASE_TENANT_SLUG")),
 	)
@@ -146,6 +146,13 @@ knubase --help
 go vet ./...
 go test -race -count=1 ./...
 ```
+
+---
+
+## Documentation & Support
+
+- **Documentation:** [https://docs.knubase.com](https://docs.knubase.com)
+- **KnuBase Console:** [https://knubase.com](https://knubase.com)
 
 ---
 
