@@ -179,7 +179,7 @@ type JWKSVerifier struct {
 }
 
 // NewJWKSVerifier creates a fail-closed Ed25519 JWKS verifier targeting baseURL.
-// baseURL may be either the KnuBase origin (e.g. "https://dev.knubase.com") or a full
+// baseURL may be either the KnuBase origin (e.g. "https://knubase.com") or a full
 // "/.well-known/jwks.json" URL.
 func NewJWKSVerifier(baseURL string, opts ...JWKSOption) *JWKSVerifier {
 	trimmed := strings.TrimRight(strings.TrimSpace(baseURL), "/")
