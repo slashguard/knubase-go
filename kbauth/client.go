@@ -6,6 +6,8 @@ package kbauth
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -217,6 +219,7 @@ type authzCacheEntry struct {
 // Client delegates authentication, Cedar RBAC authorization, and auth proxying to KnuBase.
 type Client struct {
 	baseURL          string
+	parsedBaseURL    *url.URL
 	timeout          time.Duration
 	cacheTTL         time.Duration
 	httpClient       *http.Client
@@ -228,6 +231,7 @@ type Client struct {
 	defaultAPIKey    string
 	defaultProject   string
 	expectedTenantID string
+	cacheSecret      [32]byte
 
 	mu             sync.RWMutex
 	principalCache map[string]principalCacheEntry
@@ -240,14 +244,23 @@ func blockRedirects(_ *http.Request, _ []*http.Request) error {
 
 // New constructs a strict KnuBase auth & authz Client.
 func New(baseURL string, opts ...Option) *Client {
+	trimmedBase := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	var parsedBase *url.URL
+	if trimmedBase != "" {
+		if u, err := url.Parse(trimmedBase); err == nil && u.Scheme != "" && u.Host != "" {
+			parsedBase = u
+		}
+	}
 	c := &Client{
-		baseURL:        strings.TrimRight(strings.TrimSpace(baseURL), "/"),
+		baseURL:        trimmedBase,
+		parsedBaseURL:  parsedBase,
 		timeout:        DefaultTimeout,
 		cacheTTL:       DefaultCacheTTL,
 		clock:          func() time.Time { return time.Now().UTC() },
 		principalCache: make(map[string]principalCacheEntry),
 		authzCache:     make(map[string]authzCacheEntry),
 	}
+	_, _ = rand.Read(c.cacheSecret[:])
 	for _, opt := range opts {
 		if opt != nil {
 			opt(c)
@@ -293,8 +306,8 @@ func (c *Client) now() time.Time {
 	return time.Now().UTC()
 }
 
-func cacheKey(parts ...string) string {
-	h := sha256.New()
+func (c *Client) cacheKey(parts ...string) string {
+	h := hmac.New(sha256.New, c.cacheSecret[:])
 	for i, part := range parts {
 		if i > 0 {
 			_, _ = h.Write([]byte{0})
@@ -302,6 +315,14 @@ func cacheKey(parts ...string) string {
 		_, _ = h.Write([]byte(part))
 	}
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+func (c *Client) isAppAuthRequest(authHeader, sessionCookie string) bool {
+	if c != nil && c.appAuthMode {
+		return true
+	}
+	return strings.HasPrefix(extractBearerToken(authHeader), PrefixAppSession) ||
+		strings.HasPrefix(strings.TrimSpace(sessionCookie), PrefixAppSession)
 }
 
 func extractBearerToken(authHeader string) string {
@@ -360,8 +381,8 @@ func (c *Client) extractCredentialsFromRequest(r *http.Request) (authHeader, api
 	if c != nil && c.appAuthMode {
 		if ck, err := r.Cookie(AppSessionCookieName); err == nil && strings.TrimSpace(ck.Value) != "" {
 			sessionCookie = strings.TrimSpace(ck.Value)
-			return authHeader, apiKey, sessionCookie
 		}
+		return authHeader, apiKey, sessionCookie
 	}
 	if ck, err := r.Cookie(SessionCookieName); err == nil && strings.TrimSpace(ck.Value) != "" {
 		sessionCookie = strings.TrimSpace(ck.Value)
@@ -423,10 +444,7 @@ func (c *Client) Authenticate(ctx context.Context, authHeader, apiKey, sessionCo
 		return nil, ErrUpstream
 	}
 
-	trimmedCookie := strings.TrimSpace(sessionCookie)
-	useAppAuth := c.appAuthMode ||
-		strings.HasPrefix(bearerTok, PrefixAppSession) ||
-		strings.HasPrefix(trimmedCookie, PrefixAppSession)
+	useAppAuth := c.isAppAuthRequest(authHeader, sessionCookie)
 
 	effectiveAPIKey := strings.TrimSpace(apiKey)
 	if useAppAuth && effectiveAPIKey == "" {
@@ -440,7 +458,7 @@ func (c *Client) Authenticate(ctx context.Context, authHeader, apiKey, sessionCo
 		cacheNamespace = "app_me"
 	}
 
-	key := cacheKey(cacheNamespace, authHeader, effectiveAPIKey, sessionCookie, c.defaultProject)
+	key := c.cacheKey(cacheNamespace, authHeader, effectiveAPIKey, sessionCookie, c.defaultProject, c.expectedTenantID)
 	now := c.now()
 	if c.cacheTTL > 0 {
 		c.mu.RLock()
@@ -528,12 +546,27 @@ func (c *Client) Authorize(ctx context.Context, authHeader, apiKey, sessionCooki
 	if strings.TrimSpace(checkReq.Action) == "" {
 		return failClosed("missing_action", ErrInvalidRequest)
 	}
+	if strings.TrimSpace(checkReq.ResourceTenant) == "" && c.expectedTenantID != "" {
+		checkReq.ResourceTenant = c.expectedTenantID
+	}
 
-	key := cacheKey(
-		"check",
+	useAppAuth := c.isAppAuthRequest(authHeader, sessionCookie)
+	effectiveAPIKey := strings.TrimSpace(apiKey)
+	if useAppAuth && effectiveAPIKey == "" {
+		effectiveAPIKey = c.defaultAPIKey
+	}
+
+	cacheNamespace := "check"
+	if useAppAuth {
+		cacheNamespace = "app_check"
+	}
+	key := c.cacheKey(
+		cacheNamespace,
 		authHeader,
-		apiKey,
+		effectiveAPIKey,
 		sessionCookie,
+		c.defaultProject,
+		c.expectedTenantID,
 		strings.TrimSpace(checkReq.Action),
 		strings.TrimSpace(checkReq.ResourceID),
 		strings.TrimSpace(checkReq.ResourceTenant),
@@ -561,12 +594,8 @@ func (c *Client) Authorize(ctx context.Context, authHeader, apiKey, sessionCooki
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
-	if c.appAuthMode || strings.HasPrefix(strings.TrimSpace(sessionCookie), PrefixAppSession) {
-		effKey := strings.TrimSpace(apiKey)
-		if effKey == "" {
-			effKey = c.defaultAPIKey
-		}
-		applyAppCredentials(req, authHeader, effKey, sessionCookie, c.defaultProject)
+	if useAppAuth {
+		applyAppCredentials(req, authHeader, effectiveAPIKey, sessionCookie, c.defaultProject)
 	} else {
 		applyCredentials(req, authHeader, apiKey, sessionCookie)
 	}
@@ -592,6 +621,9 @@ func (c *Client) Authorize(ctx context.Context, authHeader, apiKey, sessionCooki
 	var out CheckResponse
 	if err := json.NewDecoder(io.LimitReader(resp.Body, maxJSONResponseSize)).Decode(&out); err != nil {
 		return failClosed("authz_decode_error", fmt.Errorf("%w: decode /v1/authz/check: %v", ErrUpstream, err))
+	}
+	if c.expectedTenantID != "" && !strings.EqualFold(strings.TrimSpace(out.TenantID), c.expectedTenantID) {
+		return failClosed("tenant_mismatch", ErrForbidden)
 	}
 	// Fail-closed consistency check between Allowed boolean and Decision string.
 	if out.Allowed != (out.Decision == "allow") {
@@ -630,7 +662,7 @@ func (c *Client) Permissions(ctx context.Context, authHeader, apiKey, sessionCoo
 		return nil, fmt.Errorf("%w: %v", ErrUpstream, err)
 	}
 	req.Header.Set("Accept", "application/json")
-	if c.appAuthMode || strings.HasPrefix(strings.TrimSpace(sessionCookie), PrefixAppSession) {
+	if c.isAppAuthRequest(authHeader, sessionCookie) {
 		effKey := strings.TrimSpace(apiKey)
 		if effKey == "" {
 			effKey = c.defaultAPIKey
@@ -660,27 +692,44 @@ func (c *Client) Permissions(ctx context.Context, authHeader, apiKey, sessionCoo
 	if err := json.NewDecoder(io.LimitReader(resp.Body, maxJSONResponseSize)).Decode(&out); err != nil {
 		return nil, fmt.Errorf("%w: decode /v1/authz/permissions: %v", ErrUpstream, err)
 	}
+	if c.expectedTenantID != "" && !strings.EqualFold(strings.TrimSpace(out.TenantID), c.expectedTenantID) {
+		return nil, ErrForbidden
+	}
 	if out.Permissions == nil {
 		out.Permissions = map[string]bool{}
 	}
 	return &out, nil
 }
 
+func isSafeProxyPathString(s string) bool {
+	if s == "" || !strings.HasPrefix(s, "/") {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		isAlphaNum := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+		if !isAlphaNum && ch != '.' && ch != '_' && ch != '~' && ch != '-' && ch != '/' {
+			return false
+		}
+	}
+	return true
+}
+
 func validateProxyPath(u *url.URL) (string, bool) {
 	if u == nil {
 		return "", false
 	}
+	if u.RawPath != "" && strings.Contains(u.RawPath, "%") {
+		return "", false
+	}
 	rawPath := u.EscapedPath()
-	lower := strings.ToLower(rawPath)
-	if strings.Contains(rawPath, "..") ||
-		strings.Contains(rawPath, "\\") ||
-		strings.Contains(lower, "%2e") ||
-		strings.Contains(lower, "%2f") ||
-		strings.Contains(lower, "%5c") ||
-		strings.Contains(lower, "%00") ||
-		strings.ContainsRune(u.Path, '\x00') ||
-		strings.Contains(u.Path, "..") ||
-		strings.Contains(u.Path, "\\") {
+	if rawPath != u.Path {
+		return "", false
+	}
+	if !isSafeProxyPathString(rawPath) || !isSafeProxyPathString(u.Path) {
+		return "", false
+	}
+	if strings.Contains(u.Path, "..") || strings.Contains(u.Path, "//") {
 		return "", false
 	}
 	cleaned := path.Clean(u.Path)
@@ -696,8 +745,8 @@ func validateProxyPath(u *url.URL) (string, bool) {
 }
 
 // ProxyAuth safely reverse-proxies /v1/auth/*, /v1/app/auth/*, and /v1/authz/* requests to KnuBase.
-// It rejects path traversal attempts and preserves Set-Cookie, Authorization, X-API-Key,
-// X-KnuBase-Key, X-KnuBase-Project, X-Tenant-Slug, and Cookie headers.
+// It rejects path traversal, double-encoding, and query/fragment injection attempts, and preserves
+// Set-Cookie, Authorization, X-API-Key, X-KnuBase-Key, X-KnuBase-Project, X-Tenant-Slug, and Cookie headers.
 func (c *Client) ProxyAuth(w http.ResponseWriter, r *http.Request) {
 	if c == nil || c.baseURL == "" {
 		writeJSONError(w, http.StatusBadGateway, "auth service unavailable")
@@ -709,21 +758,34 @@ func (c *Client) ProxyAuth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	target := c.baseURL + cleanPath
-	if r.URL.RawQuery != "" {
-		target += "?" + r.URL.RawQuery
+	baseParsed := c.parsedBaseURL
+	if baseParsed == nil {
+		var err error
+		baseParsed, err = url.Parse(c.baseURL)
+		if err != nil || baseParsed.Scheme == "" || baseParsed.Host == "" {
+			writeJSONError(w, http.StatusBadGateway, "auth service unavailable")
+			return
+		}
 	}
+
+	upURL := *baseParsed
+	upURL.Path = strings.TrimRight(baseParsed.Path, "/") + cleanPath
+	upURL.RawPath = ""
+	upURL.RawQuery = r.URL.RawQuery
+	upURL.Fragment = ""
 
 	var body io.Reader
 	if r.Body != nil && r.Method != http.MethodGet && r.Method != http.MethodHead {
 		body = io.LimitReader(r.Body, maxProxyRequestSize)
 	}
 
-	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, target, body)
+	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, "", body)
 	if err != nil {
 		writeJSONError(w, http.StatusBadGateway, "failed to construct upstream auth request")
 		return
 	}
+	upReq.URL = &upURL
+	upReq.Host = upURL.Host
 
 	for _, hdr := range []string{
 		"Authorization",
@@ -800,10 +862,24 @@ func (c *Client) Middleware(next http.Handler) http.Handler {
 func (c *Client) RequireAuthz(action, minRole string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		authHeader, apiKey, sessionCookie := c.extractCredentialsFromRequest(r)
-		res, err := c.Authorize(r.Context(), authHeader, apiKey, sessionCookie, CheckRequest{
-			Action:     action,
-			ResourceID: r.Method + ":" + r.URL.Path,
-			MinRole:    minRole,
+		ctx := r.Context()
+		if _, ok := PrincipalFromContext(ctx); !ok && (c.appAuthMode || c.defaultProject != "") {
+			p, err := c.Authenticate(ctx, authHeader, apiKey, sessionCookie)
+			if err != nil {
+				if errors.Is(err, ErrForbidden) {
+					writeJSONError(w, http.StatusForbidden, "forbidden by policy")
+					return
+				}
+				writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+				return
+			}
+			ctx = WithPrincipal(ctx, p)
+		}
+		res, err := c.Authorize(ctx, authHeader, apiKey, sessionCookie, CheckRequest{
+			Action:         action,
+			ResourceID:     r.Method + ":" + r.URL.Path,
+			ResourceTenant: c.expectedTenantID,
+			MinRole:        minRole,
 		})
 		if err != nil {
 			if errors.Is(err, ErrUnauthenticated) {
@@ -817,7 +893,6 @@ func (c *Client) RequireAuthz(action, minRole string, next http.Handler) http.Ha
 			writeJSONError(w, http.StatusForbidden, "forbidden by policy")
 			return
 		}
-		ctx := r.Context()
 		if _, ok := PrincipalFromContext(ctx); !ok && res.PrincipalID != "" && res.TenantID != "" {
 			ctx = WithPrincipal(ctx, &Principal{
 				ID:       res.PrincipalID,
