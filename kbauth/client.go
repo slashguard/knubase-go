@@ -21,8 +21,14 @@ import (
 )
 
 const (
-	// SessionCookieName is the KnuBase HttpOnly session cookie name.
+	// SessionCookieName is the KnuBase HttpOnly studio/control-plane session cookie name.
 	SessionCookieName = "kb_session"
+
+	// AppSessionCookieName is the KnuBase HttpOnly customer app end-user session cookie name.
+	AppSessionCookieName = "kb_app_session"
+
+	// PrefixAppSession is the opaque token prefix for customer app end-user sessions.
+	PrefixAppSession = "kb_app_sess_"
 
 	// DefaultTimeout is the strict default HTTP timeout for KnuBase auth/authz calls.
 	DefaultTimeout = 5 * time.Second
@@ -47,17 +53,26 @@ var (
 	ErrUpstream = errors.New("kbauth: upstream auth service error")
 )
 
-// Principal represents an authenticated KnuBase caller returned by GET /v1/auth/me.
+// Principal represents an authenticated KnuBase caller returned by GET /v1/auth/me,
+// GET /v1/app/auth/me, or offline Ed25519 JWKS verification.
 type Principal struct {
-	ID         string `json:"id"`
-	Type       string `json:"type"`
-	TenantID   string `json:"tenant_id"`
-	TenantSlug string `json:"tenant_slug,omitempty"`
-	TenantName string `json:"tenant_name,omitempty"`
-	Role       string `json:"role"`
-	Email      string `json:"email,omitempty"`
-	SessionID  string `json:"session_id,omitempty"`
-	KeyType    string `json:"key_type,omitempty"`
+	ID             string `json:"id"`
+	Type           string `json:"type"`
+	TenantID       string `json:"tenant_id"`
+	TenantSlug     string `json:"tenant_slug,omitempty"`
+	TenantName     string `json:"tenant_name,omitempty"`
+	ProjectSlug    string `json:"project_slug,omitempty"`
+	Role           string `json:"role"`
+	Email          string `json:"email,omitempty"`
+	SessionID      string `json:"session_id,omitempty"`
+	KeyType        string `json:"key_type,omitempty"`
+	IsAnonymous    bool   `json:"is_anonymous,omitempty"`
+	ExternalIssuer string `json:"external_issuer,omitempty"`
+}
+
+// IsAppUser reports whether the principal represents a hosted project end-user.
+func (p *Principal) IsAppUser() bool {
+	return p != nil && p.Type == "app_user"
 }
 
 // CheckRequest is the payload sent to KnuBase POST /v1/authz/check.
@@ -140,6 +155,55 @@ func WithClock(fn func() time.Time) Option {
 	}
 }
 
+// WithJWKSVerifier sets a custom offline Ed25519 JWKS verifier for 3-part JWT tokens.
+// Passing nil explicitly disables offline JWKS verification.
+func WithJWKSVerifier(v *JWKSVerifier) Option {
+	return func(c *Client) {
+		c.jwksVerifier = v
+		c.jwksExplicit = true
+	}
+}
+
+// WithAutoJWKS enables or disables automatic initialization of an offline JWKS verifier
+// targeting <baseURL>/.well-known/jwks.json for 3-part JWT tokens (enabled by default).
+func WithAutoJWKS(enabled bool) Option {
+	return func(c *Client) {
+		c.disableAutoJWKS = !enabled
+	}
+}
+
+// WithAppAuthMode configures Authenticate and Middleware to validate opaque session tokens
+// and cookies against customer end-user GET /v1/app/auth/me instead of control-plane /v1/auth/me.
+func WithAppAuthMode() Option {
+	return func(c *Client) {
+		c.appAuthMode = true
+	}
+}
+
+// WithAPIKey sets a default KnuBase API key (typically kb_pub_*) forwarded as X-KnuBase-Key
+// and X-API-Key when verifying customer end-user credentials against /v1/app/auth/me.
+func WithAPIKey(key string) Option {
+	return func(c *Client) {
+		c.defaultAPIKey = strings.TrimSpace(key)
+	}
+}
+
+// WithProjectSlug sets a default X-KnuBase-Project header forwarded to /v1/app/auth/me
+// and enforces exact ProjectSlug binding on verified app_user principals (fail-closed).
+func WithProjectSlug(slug string) Option {
+	return func(c *Client) {
+		c.defaultProject = strings.TrimSpace(slug)
+	}
+}
+
+// WithTenantID enforces exact TenantID binding on every authenticated Principal (both offline
+// Ed25519 JWKS verification and remote /v1/auth/me or /v1/app/auth/me responses, fail-closed).
+func WithTenantID(tenantID string) Option {
+	return func(c *Client) {
+		c.expectedTenantID = strings.TrimSpace(tenantID)
+	}
+}
+
 type principalCacheEntry struct {
 	val       Principal
 	expiresAt time.Time
@@ -152,11 +216,18 @@ type authzCacheEntry struct {
 
 // Client delegates authentication, Cedar RBAC authorization, and auth proxying to KnuBase.
 type Client struct {
-	baseURL    string
-	timeout    time.Duration
-	cacheTTL   time.Duration
-	httpClient *http.Client
-	clock      func() time.Time
+	baseURL          string
+	timeout          time.Duration
+	cacheTTL         time.Duration
+	httpClient       *http.Client
+	clock            func() time.Time
+	jwksVerifier     *JWKSVerifier
+	jwksExplicit     bool
+	disableAutoJWKS  bool
+	appAuthMode      bool
+	defaultAPIKey    string
+	defaultProject   string
+	expectedTenantID string
 
 	mu             sync.RWMutex
 	principalCache map[string]principalCacheEntry
@@ -193,15 +264,26 @@ func New(baseURL string, opts ...Option) *Client {
 		}
 		c.httpClient.CheckRedirect = blockRedirects
 	}
+	if !c.jwksExplicit && !c.disableAutoJWKS && c.baseURL != "" {
+		c.jwksVerifier = NewJWKSVerifier(
+			c.baseURL,
+			WithJWKSHTTPClient(c.httpClient),
+			WithJWKSClock(c.clock),
+			WithJWKSExpectedTenantID(c.expectedTenantID),
+		)
+	}
 	return c
 }
 
-// InvalidateCache clears all cached principals and authorization decisions.
+// InvalidateCache clears all cached principals, authorization decisions, and JWKS keys.
 func (c *Client) InvalidateCache() {
 	c.mu.Lock()
 	c.principalCache = make(map[string]principalCacheEntry)
 	c.authzCache = make(map[string]authzCacheEntry)
 	c.mu.Unlock()
+	if c.jwksVerifier != nil {
+		c.jwksVerifier.Invalidate()
+	}
 }
 
 func (c *Client) now() time.Time {
@@ -222,6 +304,22 @@ func cacheKey(parts ...string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+func extractBearerToken(authHeader string) string {
+	trimmed := strings.TrimSpace(authHeader)
+	if len(trimmed) >= 7 && strings.EqualFold(trimmed[:7], "Bearer ") {
+		return strings.TrimSpace(trimmed[7:])
+	}
+	return ""
+}
+
+func isCompactJWT(token string) bool {
+	if token == "" || strings.Count(token, ".") != 2 {
+		return false
+	}
+	parts := strings.Split(token, ".")
+	return len(parts) == 3 && parts[0] != "" && parts[1] != "" && parts[2] != ""
+}
+
 func applyCredentials(req *http.Request, authHeader, apiKey, sessionCookie string) {
 	if v := strings.TrimSpace(authHeader); v != "" {
 		req.Header.Set("Authorization", v)
@@ -234,13 +332,42 @@ func applyCredentials(req *http.Request, authHeader, apiKey, sessionCookie strin
 	}
 }
 
-func extractRequestCredentials(r *http.Request) (authHeader, apiKey, sessionCookie string) {
+func applyAppCredentials(req *http.Request, authHeader, apiKey, sessionCookie, projectSlug string) {
+	if v := strings.TrimSpace(authHeader); v != "" {
+		req.Header.Set("Authorization", v)
+	}
+	if v := strings.TrimSpace(apiKey); v != "" {
+		req.Header.Set("X-KnuBase-Key", v)
+		req.Header.Set("X-API-Key", v)
+	}
+	if v := strings.TrimSpace(projectSlug); v != "" {
+		req.Header.Set("X-KnuBase-Project", v)
+	}
+	if v := strings.TrimSpace(sessionCookie); v != "" {
+		req.AddCookie(&http.Cookie{Name: AppSessionCookieName, Value: v})
+	}
+}
+
+func (c *Client) extractCredentialsFromRequest(r *http.Request) (authHeader, apiKey, sessionCookie string) {
 	if r == nil {
 		return "", "", ""
 	}
 	authHeader = strings.TrimSpace(r.Header.Get("Authorization"))
 	apiKey = strings.TrimSpace(r.Header.Get("X-API-Key"))
-	if ck, err := r.Cookie(SessionCookieName); err == nil {
+	if apiKey == "" {
+		apiKey = strings.TrimSpace(r.Header.Get("X-KnuBase-Key"))
+	}
+	if c != nil && c.appAuthMode {
+		if ck, err := r.Cookie(AppSessionCookieName); err == nil && strings.TrimSpace(ck.Value) != "" {
+			sessionCookie = strings.TrimSpace(ck.Value)
+			return authHeader, apiKey, sessionCookie
+		}
+	}
+	if ck, err := r.Cookie(SessionCookieName); err == nil && strings.TrimSpace(ck.Value) != "" {
+		sessionCookie = strings.TrimSpace(ck.Value)
+		return authHeader, apiKey, sessionCookie
+	}
+	if ck, err := r.Cookie(AppSessionCookieName); err == nil && strings.TrimSpace(ck.Value) != "" {
 		sessionCookie = strings.TrimSpace(ck.Value)
 	}
 	return authHeader, apiKey, sessionCookie
@@ -252,16 +379,68 @@ func hasCredentials(authHeader, apiKey, sessionCookie string) bool {
 		strings.TrimSpace(sessionCookie) != ""
 }
 
-// Authenticate validates credentials against KnuBase GET /v1/auth/me with SHA-256 keyed TTL caching.
+func (c *Client) validatePrincipalBinding(p *Principal) error {
+	if p == nil {
+		return ErrUnauthenticated
+	}
+	if c.appAuthMode && !p.IsAppUser() {
+		return ErrForbidden
+	}
+	if c.defaultProject != "" && p.IsAppUser() && !strings.EqualFold(strings.TrimSpace(p.ProjectSlug), c.defaultProject) {
+		return ErrForbidden
+	}
+	if c.expectedTenantID != "" && !strings.EqualFold(strings.TrimSpace(p.TenantID), c.expectedTenantID) {
+		return ErrForbidden
+	}
+	return nil
+}
+
+// Authenticate validates credentials via:
+//  1. Offline Ed25519 JWKS verification (/.well-known/jwks.json) for 3-part JWTs when configured;
+//  2. GET /v1/app/auth/me for customer end-user kb_app_sess_* sessions or when WithAppAuthMode() is set;
+//  3. GET /v1/auth/me for control-plane sessions and API keys.
 func (c *Client) Authenticate(ctx context.Context, authHeader, apiKey, sessionCookie string) (*Principal, error) {
-	if c == nil || c.baseURL == "" {
+	if c == nil || (c.baseURL == "" && c.jwksVerifier == nil) {
 		return nil, ErrUpstream
 	}
 	if !hasCredentials(authHeader, apiKey, sessionCookie) {
 		return nil, ErrUnauthenticated
 	}
 
-	key := cacheKey("me", authHeader, apiKey, sessionCookie)
+	bearerTok := extractBearerToken(authHeader)
+	if isCompactJWT(bearerTok) && c.jwksVerifier != nil {
+		p, err := c.jwksVerifier.Verify(ctx, bearerTok)
+		if err != nil {
+			return nil, err
+		}
+		if err := c.validatePrincipalBinding(p); err != nil {
+			return nil, err
+		}
+		return p, nil
+	}
+
+	if c.baseURL == "" {
+		return nil, ErrUpstream
+	}
+
+	trimmedCookie := strings.TrimSpace(sessionCookie)
+	useAppAuth := c.appAuthMode ||
+		strings.HasPrefix(bearerTok, PrefixAppSession) ||
+		strings.HasPrefix(trimmedCookie, PrefixAppSession)
+
+	effectiveAPIKey := strings.TrimSpace(apiKey)
+	if useAppAuth && effectiveAPIKey == "" {
+		effectiveAPIKey = c.defaultAPIKey
+	}
+
+	endpointPath := "/v1/auth/me"
+	cacheNamespace := "me"
+	if useAppAuth {
+		endpointPath = "/v1/app/auth/me"
+		cacheNamespace = "app_me"
+	}
+
+	key := cacheKey(cacheNamespace, authHeader, effectiveAPIKey, sessionCookie, c.defaultProject)
 	now := c.now()
 	if c.cacheTTL > 0 {
 		c.mu.RLock()
@@ -273,12 +452,16 @@ func (c *Client) Authenticate(ctx context.Context, authHeader, apiKey, sessionCo
 		}
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/v1/auth/me", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+endpointPath, nil)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrUpstream, err)
 	}
 	req.Header.Set("Accept", "application/json")
-	applyCredentials(req, authHeader, apiKey, sessionCookie)
+	if useAppAuth {
+		applyAppCredentials(req, authHeader, effectiveAPIKey, sessionCookie, c.defaultProject)
+	} else {
+		applyCredentials(req, authHeader, apiKey, sessionCookie)
+	}
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -293,15 +476,18 @@ func (c *Client) Authenticate(ctx context.Context, authHeader, apiKey, sessionCo
 	case http.StatusForbidden:
 		return nil, ErrForbidden
 	default:
-		return nil, fmt.Errorf("%w: /v1/auth/me returned status %d", ErrUpstream, resp.StatusCode)
+		return nil, fmt.Errorf("%w: %s returned status %d", ErrUpstream, endpointPath, resp.StatusCode)
 	}
 
 	var p Principal
 	if err := json.NewDecoder(io.LimitReader(resp.Body, maxJSONResponseSize)).Decode(&p); err != nil {
-		return nil, fmt.Errorf("%w: decode /v1/auth/me: %v", ErrUpstream, err)
+		return nil, fmt.Errorf("%w: decode %s: %v", ErrUpstream, endpointPath, err)
 	}
 	if strings.TrimSpace(p.ID) == "" || strings.TrimSpace(p.TenantID) == "" {
 		return nil, ErrUnauthenticated
+	}
+	if err := c.validatePrincipalBinding(&p); err != nil {
+		return nil, err
 	}
 
 	if c.cacheTTL > 0 {
@@ -375,7 +561,15 @@ func (c *Client) Authorize(ctx context.Context, authHeader, apiKey, sessionCooki
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
-	applyCredentials(req, authHeader, apiKey, sessionCookie)
+	if c.appAuthMode || strings.HasPrefix(strings.TrimSpace(sessionCookie), PrefixAppSession) {
+		effKey := strings.TrimSpace(apiKey)
+		if effKey == "" {
+			effKey = c.defaultAPIKey
+		}
+		applyAppCredentials(req, authHeader, effKey, sessionCookie, c.defaultProject)
+	} else {
+		applyCredentials(req, authHeader, apiKey, sessionCookie)
+	}
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -436,7 +630,15 @@ func (c *Client) Permissions(ctx context.Context, authHeader, apiKey, sessionCoo
 		return nil, fmt.Errorf("%w: %v", ErrUpstream, err)
 	}
 	req.Header.Set("Accept", "application/json")
-	applyCredentials(req, authHeader, apiKey, sessionCookie)
+	if c.appAuthMode || strings.HasPrefix(strings.TrimSpace(sessionCookie), PrefixAppSession) {
+		effKey := strings.TrimSpace(apiKey)
+		if effKey == "" {
+			effKey = c.defaultAPIKey
+		}
+		applyAppCredentials(req, authHeader, effKey, sessionCookie, c.defaultProject)
+	} else {
+		applyCredentials(req, authHeader, apiKey, sessionCookie)
+	}
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -485,14 +687,17 @@ func validateProxyPath(u *url.URL) (string, bool) {
 	if cleaned != u.Path {
 		return "", false
 	}
-	if !strings.HasPrefix(cleaned, "/v1/auth/") && !strings.HasPrefix(cleaned, "/v1/authz/") {
+	if !strings.HasPrefix(cleaned, "/v1/auth/") &&
+		!strings.HasPrefix(cleaned, "/v1/app/auth/") &&
+		!strings.HasPrefix(cleaned, "/v1/authz/") {
 		return "", false
 	}
 	return cleaned, true
 }
 
-// ProxyAuth safely reverse-proxies /v1/auth/* and /v1/authz/* requests to KnuBase.
-// It rejects path traversal attempts and preserves Set-Cookie, Authorization, X-API-Key, and Cookie headers.
+// ProxyAuth safely reverse-proxies /v1/auth/*, /v1/app/auth/*, and /v1/authz/* requests to KnuBase.
+// It rejects path traversal attempts and preserves Set-Cookie, Authorization, X-API-Key,
+// X-KnuBase-Key, X-KnuBase-Project, X-Tenant-Slug, and Cookie headers.
 func (c *Client) ProxyAuth(w http.ResponseWriter, r *http.Request) {
 	if c == nil || c.baseURL == "" {
 		writeJSONError(w, http.StatusBadGateway, "auth service unavailable")
@@ -520,7 +725,18 @@ func (c *Client) ProxyAuth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	for _, hdr := range []string{"Authorization", "X-API-Key", "Cookie", "Content-Type", "Accept", "User-Agent", "X-Request-ID"} {
+	for _, hdr := range []string{
+		"Authorization",
+		"X-API-Key",
+		"X-KnuBase-Key",
+		"X-KnuBase-Project",
+		"X-Tenant-Slug",
+		"Cookie",
+		"Content-Type",
+		"Accept",
+		"User-Agent",
+		"X-Request-ID",
+	} {
 		for _, val := range r.Header.Values(hdr) {
 			upReq.Header.Add(hdr, val)
 		}
@@ -561,11 +777,11 @@ func PrincipalFromContext(ctx context.Context) (*Principal, bool) {
 	return p, true
 }
 
-// Middleware authenticates incoming HTTP requests via KnuBase GET /v1/auth/me
-// and attaches the verified *Principal to the request context.
+// Middleware authenticates incoming HTTP requests (offline Ed25519 JWKS, /v1/app/auth/me,
+// or /v1/auth/me) and attaches the verified *Principal to the request context.
 func (c *Client) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		authHeader, apiKey, sessionCookie := extractRequestCredentials(r)
+		authHeader, apiKey, sessionCookie := c.extractCredentialsFromRequest(r)
 		p, err := c.Authenticate(r.Context(), authHeader, apiKey, sessionCookie)
 		if err != nil {
 			if errors.Is(err, ErrForbidden) {
@@ -583,7 +799,7 @@ func (c *Client) Middleware(next http.Handler) http.Handler {
 // Strictly fail-closed: any error or non-allow decision responds with 401/403 and never invokes next.
 func (c *Client) RequireAuthz(action, minRole string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		authHeader, apiKey, sessionCookie := extractRequestCredentials(r)
+		authHeader, apiKey, sessionCookie := c.extractCredentialsFromRequest(r)
 		res, err := c.Authorize(r.Context(), authHeader, apiKey, sessionCookie, CheckRequest{
 			Action:     action,
 			ResourceID: r.Method + ":" + r.URL.Path,
@@ -627,13 +843,14 @@ type Provider interface {
 
 var _ Provider = (*Client)(nil)
 
-// MountAuthRoutes registers the safe KnuBase /v1/auth/* and /v1/authz/* reverse proxy
-// onto mux so customer frontends can talk to same-origin auth endpoints.
+// MountAuthRoutes registers the safe KnuBase /v1/auth/*, /v1/app/auth/*, and /v1/authz/*
+// reverse proxy onto mux so customer frontends can talk to same-origin auth endpoints.
 func (c *Client) MountAuthRoutes(mux *http.ServeMux) {
 	if mux == nil {
 		return
 	}
 	mux.HandleFunc("/v1/auth/", c.ProxyAuth)
+	mux.HandleFunc("/v1/app/auth/", c.ProxyAuth)
 	mux.HandleFunc("/v1/authz/", c.ProxyAuth)
 }
 
