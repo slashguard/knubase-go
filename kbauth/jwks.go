@@ -26,6 +26,7 @@ const (
 	DefaultJWKSCacheTTL = 5 * time.Minute
 
 	jwksUnknownKIDReloadCooldown = 5 * time.Second
+	maxAllowedFutureIATSkew      = int64(300) // 5 minutes
 )
 
 var (
@@ -79,36 +80,49 @@ type JWTClaims struct {
 	MFAVerified bool   `json:"mfa_verified,omitempty"`
 	TokenType   string `json:"token_type,omitempty"`
 	ProjectSlug string `json:"project_slug,omitempty"`
+	IsAnonymous bool   `json:"is_anonymous,omitempty"`
 }
 
-// Principal converts verified JWT claims into a kbauth.Principal.
+// Principal converts verified JWTClaims into a KnuBase Principal.
 func (c *JWTClaims) Principal() *Principal {
 	if c == nil {
 		return nil
 	}
-	pType := c.TokenType
-	if pType == "" {
-		pType = "user"
+	pType := "jwt"
+	if c.TokenType == "app_user" {
+		pType = "app_user"
 	}
 	return &Principal{
-		ID:        c.Sub,
-		Type:      pType,
-		TenantID:  c.TenantID,
-		Role:      c.Role,
-		Email:     c.Email,
-		SessionID: c.SessionID,
+		ID:          c.Sub,
+		Type:        pType,
+		TenantID:    c.TenantID,
+		ProjectSlug: c.ProjectSlug,
+		Role:        c.Role,
+		Email:       c.Email,
+		SessionID:   c.SessionID,
+		IsAnonymous: c.IsAnonymous,
 	}
 }
 
 // JWKSOption configures a JWKSVerifier.
 type JWKSOption func(*JWKSVerifier)
 
+// JWKSVerifierOption is an alias for JWKSOption for ergonomic SDK compatibility.
+type JWKSVerifierOption = JWKSOption
+
 // WithJWKSIssuer overrides the expected JWT "iss" claim (defaults to DefaultJWTIssuer).
 func WithJWKSIssuer(issuer string) JWKSOption {
 	return func(v *JWKSVerifier) {
 		if s := strings.TrimSpace(issuer); s != "" {
-			v.issuer = s
+			v.expectedIssuer = s
 		}
+	}
+}
+
+// WithJWKSExpectedIssuer sets the expected JWT "iss" claim (pass "" to disable issuer matching).
+func WithJWKSExpectedIssuer(iss string) JWKSOption {
+	return func(v *JWKSVerifier) {
+		v.expectedIssuer = strings.TrimSpace(iss)
 	}
 }
 
@@ -116,8 +130,22 @@ func WithJWKSIssuer(issuer string) JWKSOption {
 func WithJWKSAudience(audience string) JWKSOption {
 	return func(v *JWKSVerifier) {
 		if s := strings.TrimSpace(audience); s != "" {
-			v.audience = s
+			v.expectedAudience = s
 		}
+	}
+}
+
+// WithJWKSExpectedAudience sets the expected JWT "aud" claim (pass "" to disable audience matching).
+func WithJWKSExpectedAudience(aud string) JWKSOption {
+	return func(v *JWKSVerifier) {
+		v.expectedAudience = strings.TrimSpace(aud)
+	}
+}
+
+// WithJWKSExpectedTenantID enforces an exact JWT "tenant_id" claim match when non-empty (fail-closed ErrForbidden).
+func WithJWKSExpectedTenantID(tenantID string) JWKSOption {
+	return func(v *JWKSVerifier) {
+		v.expectedTenantID = strings.TrimSpace(tenantID)
 	}
 }
 
@@ -142,7 +170,7 @@ func WithJWKSHTTPClient(hc *http.Client) JWKSOption {
 	}
 }
 
-// WithJWKSClock overrides the time source used for exp/nbf and cache expiry checks.
+// WithJWKSClock overrides the time source used for exp/nbf/iat and cache expiry checks.
 func WithJWKSClock(fn func() time.Time) JWKSOption {
 	return func(v *JWKSVerifier) {
 		if fn != nil {
@@ -164,14 +192,17 @@ func WithStaticJWKS(jwks JWKSResponse) JWKSOption {
 // JWKSVerifier verifies KnuBase Ed25519 (EdDSA) JWT access tokens locally using public keys
 // fetched from GET /.well-known/jwks.json (or statically provided via WithStaticJWKS).
 type JWKSVerifier struct {
-	jwksURL    string
-	issuer     string
-	audience   string
-	cacheTTL   time.Duration
-	httpClient *http.Client
-	clock      func() time.Time
-	staticKeys map[string]ed25519.PublicKey
+	jwksURL          string
+	expectedIssuer   string
+	expectedAudience string
+	expectedTenantID string
+	cacheTTL         time.Duration
+	unknownCooldown  time.Duration
+	httpClient       *http.Client
+	clock            func() time.Time
+	staticKeys       map[string]ed25519.PublicKey
 
+	refreshMu     sync.Mutex
 	mu            sync.RWMutex
 	keys          map[string]ed25519.PublicKey
 	fetchedAt     time.Time
@@ -188,12 +219,13 @@ func NewJWKSVerifier(baseURL string, opts ...JWKSOption) *JWKSVerifier {
 		jwksURL += "/.well-known/jwks.json"
 	}
 	v := &JWKSVerifier{
-		jwksURL:  jwksURL,
-		issuer:   DefaultJWTIssuer,
-		audience: DefaultJWTAudience,
-		cacheTTL: DefaultJWKSCacheTTL,
-		clock:    func() time.Time { return time.Now().UTC() },
-		keys:     make(map[string]ed25519.PublicKey),
+		jwksURL:          jwksURL,
+		expectedIssuer:   DefaultJWTIssuer,
+		expectedAudience: DefaultJWTAudience,
+		cacheTTL:         DefaultJWKSCacheTTL,
+		unknownCooldown:  jwksUnknownKIDReloadCooldown,
+		clock:            func() time.Time { return time.Now().UTC() },
+		keys:             make(map[string]ed25519.PublicKey),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -216,6 +248,24 @@ func NewJWKSVerifier(baseURL string, opts ...JWKSOption) *JWKSVerifier {
 		v.fetchedAt = v.now()
 	}
 	return v
+}
+
+// Invalidate clears the cached JWKS keyset so the next Verify call refreshes from upstream.
+// Static keys configured via WithStaticJWKS are preserved.
+func (v *JWKSVerifier) Invalidate() {
+	if v == nil {
+		return
+	}
+	v.mu.Lock()
+	if len(v.staticKeys) > 0 {
+		v.keys = v.staticKeys
+		v.fetchedAt = v.now()
+	} else {
+		v.keys = make(map[string]ed25519.PublicKey)
+		v.fetchedAt = time.Time{}
+	}
+	v.lastForcedRef = time.Time{}
+	v.mu.Unlock()
 }
 
 func (v *JWKSVerifier) now() time.Time {
@@ -255,6 +305,15 @@ func parseEd25519JWKS(jwks JWKSResponse) (map[string]ed25519.PublicKey, error) {
 
 // Refresh fetches /.well-known/jwks.json and replaces the cached Ed25519 public key map.
 func (v *JWKSVerifier) Refresh(ctx context.Context) error {
+	if v == nil {
+		return ErrUpstream
+	}
+	v.refreshMu.Lock()
+	defer v.refreshMu.Unlock()
+	return v.refreshLocked(ctx)
+}
+
+func (v *JWKSVerifier) refreshLocked(ctx context.Context) error {
 	if v == nil || v.jwksURL == "" {
 		if v != nil && len(v.staticKeys) > 0 {
 			return nil
@@ -301,44 +360,73 @@ func (v *JWKSVerifier) lookupKey(ctx context.Context, kid string) (ed25519.Publi
 	hasKeys := len(v.keys) > 0
 	expired := len(v.staticKeys) == 0 && (v.fetchedAt.IsZero() || now.Sub(v.fetchedAt) >= v.cacheTTL)
 	pub, ok := v.keys[kid]
+	lastForced := v.lastForcedRef
 	v.mu.RUnlock()
 
-	if (!hasKeys || expired) && v.jwksURL != "" {
-		if err := v.Refresh(ctx); err != nil && !hasKeys {
+	if hasKeys && !expired && ok {
+		return pub, nil
+	}
+	if len(v.staticKeys) > 0 || v.jwksURL == "" {
+		if ok {
+			return pub, nil
+		}
+		return nil, fmt.Errorf("%w: %w: %q", ErrUnauthenticated, ErrUnknownKID, kid)
+	}
+	if hasKeys && !expired && !lastForced.IsZero() && now.Sub(lastForced) < v.unknownCooldown {
+		return nil, fmt.Errorf("%w: %w: %q", ErrUnauthenticated, ErrUnknownKID, kid)
+	}
+
+	// Serialize refresh attempts with double-checked state and cooldown so concurrent
+	// cold-starts or unknown-kid bursts cannot amplify upstream requests to /.well-known/jwks.json.
+	v.refreshMu.Lock()
+	defer v.refreshMu.Unlock()
+
+	now = v.now()
+	v.mu.RLock()
+	hasKeys = len(v.keys) > 0
+	expired = len(v.staticKeys) == 0 && (v.fetchedAt.IsZero() || now.Sub(v.fetchedAt) >= v.cacheTTL)
+	pub, ok = v.keys[kid]
+	lastForced = v.lastForcedRef
+	v.mu.RUnlock()
+
+	if hasKeys && !expired && ok {
+		return pub, nil
+	}
+
+	if !hasKeys || expired {
+		if err := v.refreshLocked(ctx); err != nil && !hasKeys {
 			return nil, err
 		}
 		v.mu.RLock()
 		pub, ok = v.keys[kid]
 		v.mu.RUnlock()
+		if ok {
+			return pub, nil
+		}
+		return nil, fmt.Errorf("%w: %w: %q", ErrUnauthenticated, ErrUnknownKID, kid)
 	}
 
+	// Cache is warm and non-expired, but kid is unknown: allow at most one cooldown-guarded
+	// forced reload to pick up rotated signing keys without upstream amplification.
+	if !lastForced.IsZero() && now.Sub(lastForced) < v.unknownCooldown {
+		return nil, fmt.Errorf("%w: %w: %q", ErrUnauthenticated, ErrUnknownKID, kid)
+	}
+
+	v.mu.Lock()
+	v.lastForcedRef = now
+	v.mu.Unlock()
+
+	if err := v.refreshLocked(ctx); err != nil {
+		return nil, err
+	}
+	v.mu.RLock()
+	pub, ok = v.keys[kid]
+	v.mu.RUnlock()
 	if ok {
 		return pub, nil
 	}
 
-	// Unknown kid: perform at most one cooldown-guarded forced refresh to handle key rotation.
-	if v.jwksURL != "" && len(v.staticKeys) == 0 {
-		shouldReload := false
-		v.mu.Lock()
-		if v.lastForcedRef.IsZero() || now.Sub(v.lastForcedRef) >= jwksUnknownKIDReloadCooldown {
-			v.lastForcedRef = now
-			shouldReload = true
-		}
-		v.mu.Unlock()
-
-		if shouldReload {
-			if err := v.Refresh(ctx); err == nil {
-				v.mu.RLock()
-				pub, ok = v.keys[kid]
-				v.mu.RUnlock()
-				if ok {
-					return pub, nil
-				}
-			}
-		}
-	}
-
-	return nil, fmt.Errorf("%w: %q", ErrUnknownKID, kid)
+	return nil, fmt.Errorf("%w: %w: %q", ErrUnauthenticated, ErrUnknownKID, kid)
 }
 
 func validKnuBaseRole(role string) bool {
@@ -350,9 +438,9 @@ func validKnuBaseRole(role string) bool {
 	}
 }
 
-// VerifyToken verifies a compact KnuBase EdDSA JWT (stripping an optional "Bearer " prefix)
-// and validates its signature, kid, iss, aud, exp, nbf, and principal claims.
-func (v *JWKSVerifier) VerifyToken(ctx context.Context, rawToken string) (*JWTClaims, error) {
+// VerifyClaims verifies a compact KnuBase EdDSA JWT (stripping an optional "Bearer " prefix)
+// and validates its signature, kid, iss, aud, exp, nbf, iat, tenant binding, and principal claims.
+func (v *JWKSVerifier) VerifyClaims(ctx context.Context, rawToken string) (*JWTClaims, error) {
 	if v == nil {
 		return nil, ErrUpstream
 	}
@@ -360,27 +448,36 @@ func (v *JWKSVerifier) VerifyToken(ctx context.Context, rawToken string) (*JWTCl
 	if len(token) >= 7 && strings.EqualFold(token[:7], "Bearer ") {
 		token = strings.TrimSpace(token[7:])
 	}
+	if token == "" || strings.ContainsAny(token, "\r\n\x00 \t") {
+		return nil, fmt.Errorf("%w: %w: malformed compact jws", ErrUnauthenticated, ErrInvalidToken)
+	}
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
-		return nil, fmt.Errorf("%w: malformed compact jws", ErrInvalidToken)
+		return nil, fmt.Errorf("%w: %w: malformed compact jws", ErrUnauthenticated, ErrInvalidToken)
 	}
 
 	hdrBytes, err := base64.RawURLEncoding.Strict().DecodeString(parts[0])
 	if err != nil {
-		return nil, fmt.Errorf("%w: decode header", ErrInvalidToken)
+		return nil, fmt.Errorf("%w: %w: decode header", ErrUnauthenticated, ErrInvalidToken)
 	}
 	var hdr JWTHeader
 	if err := json.Unmarshal(hdrBytes, &hdr); err != nil {
-		return nil, fmt.Errorf("%w: parse header", ErrInvalidToken)
+		return nil, fmt.Errorf("%w: %w: parse header", ErrUnauthenticated, ErrInvalidToken)
 	}
+	// Strictly require EdDSA — reject "none", HS256, RS256, and algorithm confusion attacks.
 	if hdr.Alg != "EdDSA" {
-		return nil, fmt.Errorf("%w: %q", ErrUnsupportedAlg, hdr.Alg)
+		return nil, fmt.Errorf("%w: %w: %q", ErrUnauthenticated, ErrUnsupportedAlg, hdr.Alg)
 	}
 	if hdr.Typ != "" && !strings.EqualFold(hdr.Typ, "JWT") {
-		return nil, fmt.Errorf("%w: unsupported typ %q", ErrInvalidToken, hdr.Typ)
+		return nil, fmt.Errorf("%w: %w: unsupported typ %q", ErrUnauthenticated, ErrInvalidToken, hdr.Typ)
 	}
 	if strings.TrimSpace(hdr.KID) == "" {
-		return nil, fmt.Errorf("%w: missing kid", ErrInvalidToken)
+		return nil, fmt.Errorf("%w: %w: missing kid", ErrUnauthenticated, ErrInvalidToken)
+	}
+
+	sigBytes, err := base64.RawURLEncoding.Strict().DecodeString(parts[2])
+	if err != nil || len(sigBytes) != ed25519.SignatureSize {
+		return nil, fmt.Errorf("%w: %w: invalid signature encoding", ErrUnauthenticated, ErrInvalidToken)
 	}
 
 	pub, err := v.lookupKey(ctx, hdr.KID)
@@ -388,47 +485,64 @@ func (v *JWKSVerifier) VerifyToken(ctx context.Context, rawToken string) (*JWTCl
 		return nil, err
 	}
 
-	sigBytes, err := base64.RawURLEncoding.Strict().DecodeString(parts[2])
-	if err != nil || len(sigBytes) != ed25519.SignatureSize {
-		return nil, fmt.Errorf("%w: invalid signature encoding", ErrInvalidToken)
-	}
-
 	signingInput := parts[0] + "." + parts[1]
 	if !ed25519.Verify(pub, []byte(signingInput), sigBytes) {
-		return nil, fmt.Errorf("%w: signature verification failed", ErrInvalidToken)
+		return nil, fmt.Errorf("%w: %w: signature verification failed", ErrUnauthenticated, ErrInvalidToken)
 	}
 
 	payloadBytes, err := base64.RawURLEncoding.Strict().DecodeString(parts[1])
 	if err != nil {
-		return nil, fmt.Errorf("%w: decode payload", ErrInvalidToken)
+		return nil, fmt.Errorf("%w: %w: decode payload", ErrUnauthenticated, ErrInvalidToken)
 	}
 	var claims JWTClaims
 	if err := json.Unmarshal(payloadBytes, &claims); err != nil {
-		return nil, fmt.Errorf("%w: parse claims", ErrInvalidToken)
+		return nil, fmt.Errorf("%w: %w: parse claims", ErrUnauthenticated, ErrInvalidToken)
 	}
 
-	if subtle.ConstantTimeCompare([]byte(claims.Iss), []byte(v.issuer)) != 1 {
-		return nil, fmt.Errorf("%w: issuer mismatch", ErrInvalidToken)
+	if v.expectedIssuer != "" && subtle.ConstantTimeCompare([]byte(claims.Iss), []byte(v.expectedIssuer)) != 1 {
+		return nil, fmt.Errorf("%w: %w: issuer mismatch", ErrUnauthenticated, ErrInvalidToken)
 	}
-	if subtle.ConstantTimeCompare([]byte(claims.Aud), []byte(v.audience)) != 1 {
-		return nil, fmt.Errorf("%w: audience mismatch", ErrInvalidToken)
+	if v.expectedAudience != "" && subtle.ConstantTimeCompare([]byte(claims.Aud), []byte(v.expectedAudience)) != 1 {
+		return nil, fmt.Errorf("%w: %w: audience mismatch", ErrUnauthenticated, ErrInvalidToken)
 	}
 
 	nowUnix := v.now().Unix()
 	if claims.Exp <= 0 || nowUnix >= claims.Exp {
-		return nil, ErrTokenExpired
+		return nil, fmt.Errorf("%w: %w", ErrUnauthenticated, ErrTokenExpired)
 	}
-	if claims.Nbf <= 0 || nowUnix < claims.Nbf {
-		return nil, ErrTokenNotYetValid
+	if claims.Nbf > 0 && nowUnix < claims.Nbf {
+		return nil, fmt.Errorf("%w: %w", ErrUnauthenticated, ErrTokenNotYetValid)
+	}
+	if claims.Iat > 0 && claims.Iat > nowUnix+maxAllowedFutureIATSkew {
+		return nil, fmt.Errorf("%w: %w: future iat", ErrUnauthenticated, ErrInvalidToken)
 	}
 	if strings.TrimSpace(claims.Sub) == "" || strings.TrimSpace(claims.TenantID) == "" || !validKnuBaseRole(claims.Role) {
-		return nil, fmt.Errorf("%w: missing or invalid principal claims", ErrInvalidToken)
+		return nil, fmt.Errorf("%w: %w: missing or invalid principal claims", ErrUnauthenticated, ErrInvalidToken)
 	}
+	if v.expectedTenantID != "" && !strings.EqualFold(strings.TrimSpace(claims.TenantID), v.expectedTenantID) {
+		return nil, ErrForbidden
+	}
+	// Mirror server invariant: app_user tokens may only carry member or viewer roles.
 	if claims.TokenType == "app_user" && claims.Role != "member" && claims.Role != "viewer" {
-		return nil, fmt.Errorf("%w: app_user token role must be member or viewer", ErrInvalidToken)
+		return nil, fmt.Errorf("%w: %w: app_user token role must be member or viewer", ErrUnauthenticated, ErrInvalidToken)
 	}
 
 	return &claims, nil
+}
+
+// VerifyToken verifies a compact Ed25519 JWT offline against the cached JWKS and returns its claims.
+// It is an alias for VerifyClaims for ergonomic SDK usage.
+func (v *JWKSVerifier) VerifyToken(ctx context.Context, rawToken string) (*JWTClaims, error) {
+	return v.VerifyClaims(ctx, rawToken)
+}
+
+// Verify validates a compact Ed25519 JWT offline via JWKS and returns the authenticated Principal.
+func (v *JWKSVerifier) Verify(ctx context.Context, rawToken string) (*Principal, error) {
+	claims, err := v.VerifyClaims(ctx, rawToken)
+	if err != nil {
+		return nil, err
+	}
+	return claims.Principal(), nil
 }
 
 // JWTMiddleware authenticates incoming HTTP requests carrying an "Authorization: Bearer <jwt>"
@@ -442,6 +556,10 @@ func (v *JWKSVerifier) JWTMiddleware(next http.Handler) http.Handler {
 		}
 		claims, err := v.VerifyToken(r.Context(), authHeader)
 		if err != nil {
+			if errors.Is(err, ErrForbidden) {
+				writeJSONError(w, http.StatusForbidden, "forbidden")
+				return
+			}
 			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}

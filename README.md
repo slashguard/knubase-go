@@ -9,7 +9,7 @@ Official zero-dependency Go SDK, authentication/authorization middleware, Edge F
 ## Install the Go SDK
 
 ```bash
-go get github.com/slashguard/knubase-go@v0.3.1
+go get github.com/slashguard/knubase-go@v0.3.3
 ```
 
 Zero external dependencies — pure Go standard library.
@@ -83,16 +83,24 @@ import (
 func main() {
 	authClient := kbauth.New(
 		os.Getenv("KNUBASE_URL"),
+		kbauth.WithAppAuthMode(),
+		kbauth.WithAPIKey(os.Getenv("KNUBASE_PUB_KEY")),
+		kbauth.WithProjectSlug(os.Getenv("KNUBASE_PROJECT_SLUG")),
+		kbauth.WithTenantID(os.Getenv("KNUBASE_TENANT_ID")),
 		kbauth.WithTimeout(5*time.Second),
 		kbauth.WithCacheTTL(30*time.Second),
 	)
 
-	// Optional: local zero-hop Ed25519 JWT verification via GET /.well-known/jwks.json
-	jwksVerifier := kbauth.NewJWKSVerifier(os.Getenv("KNUBASE_URL"))
+	// Optional: standalone local zero-hop Ed25519 JWT verification via GET /.well-known/jwks.json
+	// (kbauth.New also auto-initializes an offline JWKS verifier for 3-part Bearer JWTs by default)
+	jwksVerifier := kbauth.NewJWKSVerifier(
+		os.Getenv("KNUBASE_URL"),
+		kbauth.WithJWKSExpectedTenantID(os.Getenv("KNUBASE_TENANT_ID")),
+	)
 
 	mux := http.NewServeMux()
 
-	// Reverse-proxy same-origin /v1/auth/* and /v1/authz/* safely to KnuBase
+	// Reverse-proxy same-origin /v1/auth/*, /v1/app/auth/*, and /v1/authz/* safely to KnuBase
 	authClient.MountAuthRoutes(mux)
 
 	// Guard routes with fail-closed Cedar RBAC
@@ -128,8 +136,8 @@ curl -fsSL https://github.com/slashguard/knubase-go/releases/latest/download/ins
 Pin a specific release or custom install directory:
 
 ```bash
-curl -fsSL https://github.com/slashguard/knubase-go/releases/download/v0.3.1/install.sh | \
-  KNUBASE_VERSION=v0.3.1 KNUBASE_INSTALL_DIR="$HOME/.local/bin" sh
+curl -fsSL https://github.com/slashguard/knubase-go/releases/download/v0.3.3/install.sh | \
+  KNUBASE_VERSION=v0.3.3 KNUBASE_INSTALL_DIR="$HOME/.local/bin" sh
 ```
 
 Verify installation:
