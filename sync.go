@@ -241,14 +241,16 @@ type SyncChange struct {
 	CreatedAt           string          `json:"created_at,omitempty"`
 }
 
-// SyncCursor tracks the MVCC-safe (tx_id, revision_id) pull watermark.
+// SyncCursor tracks the MVCC-safe pull watermark and signed opaque tenant-bound cursor token.
 type SyncCursor struct {
-	CursorXID int64 `json:"cursor_xid"`
-	CursorRev int64 `json:"cursor_rev"`
+	Cursor    string `json:"cursor,omitempty"`
+	CursorXID int64  `json:"cursor_xid"`
+	CursorRev int64  `json:"cursor_rev"`
 }
 
 // SyncPullOptions configures GET /v1/sync/pull query parameters.
 type SyncPullOptions struct {
+	Cursor    string
 	CursorXID int64
 	CursorRev int64
 	Table     string
@@ -258,6 +260,7 @@ type SyncPullOptions struct {
 // SyncPullResponse is the 200 OK response envelope from GET /v1/sync/pull.
 type SyncPullResponse struct {
 	Changes       []SyncChange `json:"changes"`
+	Cursor        string       `json:"cursor,omitempty"`
 	NextCursorXID int64        `json:"next_cursor_xid"`
 	NextCursorRev int64        `json:"next_cursor_rev"`
 	SafeXMin      int64        `json:"safe_xmin"`
@@ -338,13 +341,16 @@ func (c *Client) PullSync(ctx context.Context, opts SyncPullOptions) (*SyncPullR
 	if err := c.validateBase(); err != nil {
 		return nil, err
 	}
-	if opts.CursorXID < 0 || opts.CursorRev < 0 {
-		return nil, fmt.Errorf("%w: negative sync cursor", ErrInvalidConfig)
-	}
-
 	q := url.Values{}
-	q.Set("cursor_xid", strconv.FormatInt(opts.CursorXID, 10))
-	q.Set("cursor_rev", strconv.FormatInt(opts.CursorRev, 10))
+	if opaqueCursor := strings.TrimSpace(opts.Cursor); opaqueCursor != "" {
+		q.Set("cursor", opaqueCursor)
+	} else {
+		if opts.CursorXID < 0 || opts.CursorRev < 0 {
+			return nil, fmt.Errorf("%w: negative sync cursor", ErrInvalidConfig)
+		}
+		q.Set("cursor_xid", strconv.FormatInt(opts.CursorXID, 10))
+		q.Set("cursor_rev", strconv.FormatInt(opts.CursorRev, 10))
+	}
 	if table := strings.TrimSpace(opts.Table); table != "" {
 		safeTable, err := validateSegment("table", table)
 		if err != nil {
@@ -727,6 +733,7 @@ func (s *OfflineSyncClient) SyncOnce(ctx context.Context) (*SyncReport, error) {
 		}
 
 		pullResp, err := s.client.PullSync(ctx, SyncPullOptions{
+			Cursor:    cursor.Cursor,
 			CursorXID: cursor.CursorXID,
 			CursorRev: cursor.CursorRev,
 			Table:     s.table,
@@ -764,6 +771,7 @@ func (s *OfflineSyncClient) SyncOnce(ctx context.Context) (*SyncReport, error) {
 		}
 
 		cursor = SyncCursor{
+			Cursor:    strings.TrimSpace(pullResp.Cursor),
 			CursorXID: pullResp.NextCursorXID,
 			CursorRev: pullResp.NextCursorRev,
 		}
