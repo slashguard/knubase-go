@@ -992,6 +992,33 @@ func (m *MemorySyncStore) SwapShadowSnapshot(_ context.Context, snapshot []SyncC
 			TxID:         ch.TxID,
 		}
 	}
+	for _, mut := range m.outbox {
+		tbl := fresh[mut.Table]
+		if tbl == nil {
+			tbl = make(map[string]LocalRecord)
+			fresh[mut.Table] = tbl
+		}
+		existing, hasExisting := tbl[mut.RecordID]
+		status := mut.RecordStatus
+		if status == "" {
+			if mut.Op == "delete" {
+				status = "deleted"
+			} else {
+				status = "active"
+			}
+		}
+		nk := mut.NaturalKey
+		if nk == "" && hasExisting {
+			nk = existing.NaturalKey
+		}
+		tbl[mut.RecordID] = LocalRecord{
+			Table:        mut.Table,
+			RecordID:     mut.RecordID,
+			NaturalKey:   nk,
+			RecordStatus: status,
+			Payload:      append(json.RawMessage(nil), mut.Payload...),
+		}
+	}
 	m.records = fresh
 	m.cursor = cursor
 	return nil

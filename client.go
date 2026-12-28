@@ -70,6 +70,21 @@ type MCPToolResult struct {
 	IsError bool         `json:"isError,omitempty"`
 }
 
+// MCPToolAnnotations describes optional behavioral hints for an MCP tool.
+type MCPToolAnnotations struct {
+	ReadOnlyHint    bool `json:"readOnlyHint,omitempty"`
+	DestructiveHint bool `json:"destructiveHint,omitempty"`
+	IdempotentHint  bool `json:"idempotentHint,omitempty"`
+}
+
+// MCPToolDefinition describes an available hosted MCP tool returned by tools/list.
+type MCPToolDefinition struct {
+	Name        string              `json:"name"`
+	Description string              `json:"description"`
+	InputSchema map[string]any      `json:"inputSchema,omitempty"`
+	Annotations *MCPToolAnnotations `json:"annotations,omitempty"`
+}
+
 // Option configures optional Client parameters.
 type Option func(*Client)
 
@@ -197,8 +212,32 @@ func (c *Client) validateBase() error {
 	return nil
 }
 
+const maxSSERetryDelay = time.Hour
+
 func hasControlChars(s string) bool {
 	return strings.ContainsAny(s, "\r\n\x00")
+}
+
+func hasForbiddenSSEIDChars(s string) bool {
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b <= 0x1f || b == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func isASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func validateSegment(label, val string) (string, error) {
@@ -300,7 +339,7 @@ func (c *Client) SubscribeSSE(ctx context.Context, channel string, lastEventID s
 		return err
 	}
 	cursor := strings.TrimSpace(lastEventID)
-	if hasControlChars(cursor) {
+	if hasForbiddenSSEIDChars(cursor) {
 		return fmt.Errorf("%w: lastEventID contains control characters", ErrInvalidConfig)
 	}
 
@@ -384,17 +423,27 @@ func readSSEStream(
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 
 	var (
-		eventID   string
-		eventType string
-		dataLines []string
+		eventID      string
+		hasEventID   bool
+		eventType    string
+		dataLines    []string
+		pendingRetry time.Duration
+		hasRetry     bool
 	)
 
 	dispatch := func() error {
-		if len(dataLines) == 0 && eventID == "" && eventType == "" {
-			return nil
+		if hasRetry {
+			retryDelay = pendingRetry
+			hasRetry = false
 		}
-		if eventID != "" {
+		if hasEventID {
 			cursor = eventID
+			eventID = ""
+			hasEventID = false
+		}
+		if len(dataLines) == 0 {
+			eventType = ""
+			return nil
 		}
 		evType := eventType
 		if evType == "" {
@@ -405,7 +454,6 @@ func readSSEStream(
 			Event: evType,
 			Data:  json.RawMessage(strings.Join(dataLines, "\n")),
 		}
-		eventID = ""
 		eventType = ""
 		dataLines = dataLines[:0]
 		return handler(ev)
@@ -428,25 +476,29 @@ func readSSEStream(
 		}
 		switch field {
 		case "id":
-			if !hasControlChars(val) {
+			if !hasForbiddenSSEIDChars(val) {
 				eventID = val
+				hasEventID = true
 			}
 		case "event":
 			eventType = val
 		case "data":
 			dataLines = append(dataLines, val)
 		case "retry":
-			if ms, err := strconv.Atoi(strings.TrimSpace(val)); err == nil && ms >= 0 {
-				retryDelay = time.Duration(ms) * time.Millisecond
+			if isASCIIDigits(val) {
+				ms, err := strconv.ParseInt(val, 10, 64)
+				if err != nil || ms > int64(maxSSERetryDelay/time.Millisecond) {
+					pendingRetry = maxSSERetryDelay
+				} else {
+					pendingRetry = time.Duration(ms) * time.Millisecond
+				}
+				hasRetry = true
 			}
 		}
 	}
 
-	if len(dataLines) > 0 {
-		if err := dispatch(); err != nil {
-			return cursor, retryDelay, err
-		}
-	}
+	// KB-02: Discard any incomplete trailing frame at EOF (no blank-line terminator)
+	// and do NOT advance cursor so reconnect replays the complete frame.
 	return cursor, retryDelay, nil
 }
 
@@ -478,6 +530,36 @@ type mcpRPCResponse struct {
 	} `json:"error,omitempty"`
 }
 
+func validateMCPRPCEnvelope(statusCode int, expectedID int64, jsonrpc string, rawID json.RawMessage, isError bool, body []byte) error {
+	if jsonrpc != "2.0" {
+		return &APIError{
+			StatusCode: statusCode,
+			Message:    fmt.Sprintf("invalid mcp jsonrpc version: %q", jsonrpc),
+			Body:       string(body),
+		}
+	}
+	trimmedID := bytes.TrimSpace(rawID)
+	if len(trimmedID) == 0 {
+		return &APIError{
+			StatusCode: statusCode,
+			Message:    "mcp response missing id",
+			Body:       string(body),
+		}
+	}
+	if isError && bytes.Equal(trimmedID, []byte("null")) {
+		return nil
+	}
+	var gotID int64
+	if err := json.Unmarshal(trimmedID, &gotID); err != nil || gotID != expectedID {
+		return &APIError{
+			StatusCode: statusCode,
+			Message:    fmt.Sprintf("mcp response id mismatch: got %s, want %d", string(trimmedID), expectedID),
+			Body:       string(body),
+		}
+	}
+	return nil
+}
+
 // MCPCall invokes a hosted KnuBase MCP tool via JSON-RPC 2.0 POST /v1/mcp (method: "tools/call").
 func (c *Client) MCPCall(ctx context.Context, tool string, args any) (*MCPToolResult, error) {
 	if err := c.validateBase(); err != nil {
@@ -491,9 +573,10 @@ func (c *Client) MCPCall(ctx context.Context, tool string, args any) (*MCPToolRe
 		args = map[string]any{}
 	}
 
+	reqID := c.mcpSeq.Add(1)
 	reqBody := mcpRPCRequest{
 		JSONRPC: "2.0",
-		ID:      c.mcpSeq.Add(1),
+		ID:      reqID,
 		Method:  "tools/call",
 		Params: map[string]any{
 			"name":      toolName,
@@ -533,6 +616,9 @@ func (c *Client) MCPCall(ctx context.Context, tool string, args any) (*MCPToolRe
 	if err := json.Unmarshal(body, &rpcResp); err != nil {
 		return nil, fmt.Errorf("decode mcp response: %w", err)
 	}
+	if err := validateMCPRPCEnvelope(resp.StatusCode, reqID, rpcResp.JSONRPC, rpcResp.ID, rpcResp.Error != nil, body); err != nil {
+		return nil, err
+	}
 	if rpcResp.Error != nil {
 		return nil, &APIError{
 			StatusCode: resp.StatusCode,
@@ -549,6 +635,87 @@ func (c *Client) MCPCall(ctx context.Context, tool string, args any) (*MCPToolRe
 		}
 	}
 	return rpcResp.Result, nil
+}
+
+type mcpListToolsRPCResponse struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Result  *struct {
+		Tools []MCPToolDefinition `json:"tools"`
+	} `json:"result,omitempty"`
+	Error *struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	} `json:"error,omitempty"`
+}
+
+// MCPListTools lists available hosted KnuBase MCP tools via JSON-RPC 2.0 POST /v1/mcp (method: "tools/list").
+func (c *Client) MCPListTools(ctx context.Context) ([]MCPToolDefinition, error) {
+	if err := c.validateBase(); err != nil {
+		return nil, err
+	}
+
+	reqID := c.mcpSeq.Add(1)
+	reqBody := mcpRPCRequest{
+		JSONRPC: "2.0",
+		ID:      reqID,
+		Method:  "tools/list",
+	}
+
+	encoded, err := json.Marshal(reqBody)
+	if err != nil {
+		return nil, fmt.Errorf("marshal mcp request: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/v1/mcp", bytes.NewReader(encoded))
+	if err != nil {
+		return nil, fmt.Errorf("build mcp request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if err := c.applyHeaders(req); err != nil {
+		return nil, err
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, fmt.Errorf("read mcp response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, decodeAPIError(resp.StatusCode, body)
+	}
+
+	var rpcResp mcpListToolsRPCResponse
+	if err := json.Unmarshal(body, &rpcResp); err != nil {
+		return nil, fmt.Errorf("decode mcp response: %w", err)
+	}
+	if err := validateMCPRPCEnvelope(resp.StatusCode, reqID, rpcResp.JSONRPC, rpcResp.ID, rpcResp.Error != nil, body); err != nil {
+		return nil, err
+	}
+	if rpcResp.Error != nil {
+		return nil, &APIError{
+			StatusCode: resp.StatusCode,
+			Code:       rpcResp.Error.Code,
+			Message:    rpcResp.Error.Message,
+			Body:       string(body),
+		}
+	}
+	if rpcResp.Result == nil {
+		return nil, &APIError{
+			StatusCode: resp.StatusCode,
+			Message:    "mcp response missing result",
+			Body:       string(body),
+		}
+	}
+	if rpcResp.Result.Tools == nil {
+		return []MCPToolDefinition{}, nil
+	}
+	return rpcResp.Result.Tools, nil
 }
 
 func decodeAPIError(status int, body []byte) *APIError {

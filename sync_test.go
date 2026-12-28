@@ -925,3 +925,45 @@ func TestOfflineSyncClient_OpaqueSignedCursorRoundTrip(t *testing.T) {
 		t.Fatalf("unexpected final persisted cursor: %+v", rep.Cursor)
 	}
 }
+
+func TestMemorySyncStore_SwapShadowSnapshotPreservesPendingOutboxOverlay(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store := NewMemorySyncStore()
+	pendingID, err := GenerateUUIDv7()
+	if err != nil {
+		t.Fatalf("GenerateUUIDv7(record): %v", err)
+	}
+	mutID, err := GenerateUUIDv7()
+	if err != nil {
+		t.Fatalf("GenerateUUIDv7(mutation): %v", err)
+	}
+
+	if err := store.EnqueueMutation(ctx, SyncMutation{
+		MutationID: mutID,
+		Table:      "notes",
+		RecordID:   pendingID,
+		Op:         "insert",
+		ObservedAt: "2026-12-28T00:00:00Z",
+		DeviceSeq:  1,
+		Payload:    json.RawMessage(`{"title":"on-site note"}`),
+	}); err != nil {
+		t.Fatalf("EnqueueMutation: %v", err)
+	}
+
+	if err := store.SwapShadowSnapshot(ctx, nil, SyncCursor{CursorXID: 42, CursorRev: 1}); err != nil {
+		t.Fatalf("SwapShadowSnapshot: %v", err)
+	}
+
+	if got := store.PendingCount(); got != 1 {
+		t.Fatalf("PendingCount = %d, want 1", got)
+	}
+	rec, ok := store.Record("notes", pendingID)
+	if !ok {
+		t.Fatalf("expected pending record %s to remain visible after SwapShadowSnapshot", pendingID)
+	}
+	if string(rec.Payload) != `{"title":"on-site note"}` {
+		t.Fatalf("unexpected overlaid payload: %s", string(rec.Payload))
+	}
+}

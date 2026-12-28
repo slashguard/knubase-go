@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -379,5 +380,313 @@ func TestClient_WithAccessTokenConcurrencySafeClone(t *testing.T) {
 	}
 	if res["auth"] != "Bearer kb_pub_shared_base" {
 		t.Fatalf("expected apiKey fallback on empty token clone, got %+v", res)
+	}
+}
+
+func TestSubscribeSSE_DiscardsIncompleteFrameAtEOFAndResumesPreviousID(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	var connNum atomic.Int32
+	var (
+		mu          sync.Mutex
+		seenLastIDs []string
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		cursor := r.Header.Get("Last-Event-ID")
+		mu.Lock()
+		seenLastIDs = append(seenLastIDs, cursor)
+		mu.Unlock()
+
+		if connNum.Add(1) == 1 {
+			// Complete event 41, followed by interrupted event 42 (no blank-line terminator before EOF).
+			// Also includes an uncommitted retry directive that must be discarded.
+			fmt.Fprint(w, "id: 41\nevent: order.created\ndata: {\"qty\":1}\n\nretry: 60000\nid: 42\nevent: order.updated\ndata: {\"qty\":")
+			return
+		}
+		if cursor == "41" {
+			// Multi-line data payload terminated with CRLF blank line.
+			fmt.Fprint(w, "id: 42\r\nevent: order.updated\r\ndata: {\"qty\":\r\ndata: 2}\r\n\r\n")
+		}
+		fmt.Fprint(w, "id: 43\nevent: order.done\ndata: {\"qty\":3}\n\n")
+	}))
+	defer srv.Close()
+
+	cli := New(srv.URL, "kb_pub_sse_kb02", WithRetryDelay(time.Millisecond))
+	done := errors.New("complete")
+
+	var (
+		valid   []SSEEvent
+		invalid []SSEEvent
+	)
+	started := time.Now()
+	err := cli.SubscribeSSE(ctx, "orders", "40", func(ev SSEEvent) error {
+		if json.Valid(ev.Data) {
+			valid = append(valid, ev)
+		} else {
+			invalid = append(invalid, ev)
+		}
+		if ev.ID == "43" {
+			return done
+		}
+		return nil
+	})
+	if !errors.Is(err, done) {
+		t.Fatalf("SSE stopped with %v, want %v", err, done)
+	}
+	if time.Since(started) > 2*time.Second {
+		t.Fatalf("reconnect took too long (%v); partial retry directive should have been discarded", time.Since(started))
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenLastIDs) != 2 || seenLastIDs[0] != "40" || seenLastIDs[1] != "41" {
+		t.Fatalf("expected Last-Event-ID sequence [40 41], got %v", seenLastIDs)
+	}
+	if len(invalid) != 0 {
+		t.Fatalf("expected zero partial/invalid events, got %+v", invalid)
+	}
+	if len(valid) != 3 {
+		t.Fatalf("expected 3 complete events (41, 42, 43), got %d: %+v", len(valid), valid)
+	}
+	if valid[0].ID != "41" || string(valid[0].Data) != `{"qty":1}` {
+		t.Fatalf("unexpected event 0: %+v (%s)", valid[0], string(valid[0].Data))
+	}
+	if valid[1].ID != "42" || string(valid[1].Data) != "{\"qty\":\n2}" {
+		t.Fatalf("unexpected event 1: %+v (%q)", valid[1], string(valid[1].Data))
+	}
+	if valid[2].ID != "43" || string(valid[2].Data) != `{"qty":3}` {
+		t.Fatalf("unexpected event 2: %+v (%s)", valid[2], string(valid[2].Data))
+	}
+}
+
+func TestMCPListTools_JSONRPC2AndErrors(t *testing.T) {
+	t.Parallel()
+
+	var mode atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/mcp" {
+			http.NotFound(w, r)
+			return
+		}
+		if got := r.Header.Get("Authorization"); got != "Bearer kb_sec_mcp_list" {
+			t.Errorf("unexpected Authorization header: %q", got)
+		}
+		if got := r.Header.Get("X-API-Key"); got != "kb_sec_mcp_list" {
+			t.Errorf("unexpected X-API-Key header: %q", got)
+		}
+
+		var req struct {
+			JSONRPC string `json:"jsonrpc"`
+			ID      int64  `json:"id"`
+			Method  string `json:"method"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("decode mcp tools/list req: %v", err)
+		}
+		if req.JSONRPC != "2.0" || req.Method != "tools/list" {
+			t.Errorf("unexpected jsonrpc envelope: %+v", req)
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		switch mode.Load() {
+		case 0:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"tools": []map[string]any{
+						{
+							"name":        "knubase_query_readonly",
+							"description": "Execute a read-only SQL query",
+							"inputSchema": map[string]any{"type": "object"},
+							"annotations": map[string]any{
+								"readOnlyHint":   true,
+								"idempotentHint": true,
+							},
+						},
+						{
+							"name":        "knubase_list_tables",
+							"description": "List tenant tables",
+							"inputSchema": map[string]any{"type": "object"},
+						},
+					},
+				},
+			})
+		case 1:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"error": map[string]any{
+					"code":    -32603,
+					"message": "internal mcp error",
+				},
+			})
+		case 2:
+			w.WriteHeader(http.StatusUnauthorized)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized"})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result":  map[string]any{},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL, "kb_sec_mcp_list")
+
+	tools, err := c.MCPListTools(context.Background())
+	if err != nil {
+		t.Fatalf("MCPListTools failed: %v", err)
+	}
+	if len(tools) != 2 {
+		t.Fatalf("expected 2 tools, got %d: %+v", len(tools), tools)
+	}
+	if tools[0].Name != "knubase_query_readonly" || tools[0].Annotations == nil || !tools[0].Annotations.ReadOnlyHint {
+		t.Fatalf("unexpected first tool: %+v", tools[0])
+	}
+	if tools[1].Name != "knubase_list_tables" || tools[1].InputSchema["type"] != "object" {
+		t.Fatalf("unexpected second tool: %+v", tools[1])
+	}
+
+	// JSON-RPC error
+	mode.Store(1)
+	_, err = c.MCPListTools(context.Background())
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.Code != -32603 {
+		t.Fatalf("expected JSON-RPC -32603 *APIError, got %v", err)
+	}
+
+	// HTTP 401 error
+	mode.Store(2)
+	_, err = c.MCPListTools(context.Background())
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected HTTP 401 *APIError, got %v", err)
+	}
+
+	// Empty tools list returns non-nil empty slice
+	mode.Store(3)
+	emptyTools, err := c.MCPListTools(context.Background())
+	if err != nil {
+		t.Fatalf("MCPListTools empty result failed: %v", err)
+	}
+	if emptyTools == nil || len(emptyTools) != 0 {
+		t.Fatalf("expected non-nil empty slice, got %#v", emptyTools)
+	}
+}
+
+func TestReadSSEStream_StrictRetryAndIDValidation(t *testing.T) {
+	t.Parallel()
+
+	// 1. Non-digit retry values ("0ms", "100abc", "+100", "-5", " 50", empty) must be ignored,
+	//    and C0/DEL control chars in id: must be ignored while valid values apply on blank line.
+	stream := strings.Join([]string{
+		"id: 10",
+		"retry: 0ms",
+		"retry: 100abc",
+		"retry: +100",
+		"retry: -5",
+		"retry:  50",
+		"retry: ",
+		"data: {\"n\":1}",
+		"",
+		"id: bad\x07bell",
+		"id: bad\x7fdel",
+		"retry: 50",
+		"data: {\"n\":2}",
+		"",
+		"",
+	}, "\n")
+
+	var events []SSEEvent
+	cursor, retryDelay, err := readSSEStream(strings.NewReader(stream), "9", 250*time.Millisecond, func(ev SSEEvent) error {
+		events = append(events, ev)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("readSSEStream returned error: %v", err)
+	}
+	if cursor != "10" {
+		t.Fatalf("cursor = %q, want %q (control-char ids must be ignored)", cursor, "10")
+	}
+	if retryDelay != 50*time.Millisecond {
+		t.Fatalf("retryDelay = %v, want 50ms", retryDelay)
+	}
+	if len(events) != 2 || events[0].ID != "10" || events[1].ID != "10" {
+		t.Fatalf("unexpected events: %+v", events)
+	}
+
+	// 2. Oversized ASCII-digit retry value must clamp safely to maxSSERetryDelay without int64 overflow.
+	hugeStream := "retry: 99999999999999999999\n\n"
+	_, clampedRetry, err := readSSEStream(strings.NewReader(hugeStream), "", 10*time.Millisecond, func(SSEEvent) error {
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("readSSEStream huge retry returned error: %v", err)
+	}
+	if clampedRetry != maxSSERetryDelay {
+		t.Fatalf("clampedRetry = %v, want %v", clampedRetry, maxSSERetryDelay)
+	}
+}
+
+func TestMCP_ValidatesJSONRPCEnvelopeVersionAndID(t *testing.T) {
+	t.Parallel()
+
+	var mode atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID int64 `json:"id"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		switch mode.Load() {
+		case 0:
+			// Wrong jsonrpc version
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "1.0",
+				"id":      req.ID,
+				"result":  map[string]any{"tools": []any{}, "content": []any{}},
+			})
+		case 1:
+			// Mismatched response id
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID + 99,
+				"result":  map[string]any{"tools": []any{}, "content": []any{}},
+			})
+		default:
+			// Missing response id
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"result":  map[string]any{"tools": []any{}, "content": []any{}},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL, "kb_sec_mcp_env")
+
+	for _, tc := range []struct {
+		name string
+		mode int32
+		want string
+	}{
+		{"wrong jsonrpc version", 0, "invalid mcp jsonrpc version"},
+		{"mismatched id", 1, "id mismatch"},
+		{"missing id", 2, "missing id"},
+	} {
+		mode.Store(tc.mode)
+		if _, err := c.MCPListTools(context.Background()); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("MCPListTools(%s): got err=%v, want substring %q", tc.name, err, tc.want)
+		}
+		if _, err := c.MCPCall(context.Background(), "knubase_list_tables", nil); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("MCPCall(%s): got err=%v, want substring %q", tc.name, err, tc.want)
+		}
 	}
 }
