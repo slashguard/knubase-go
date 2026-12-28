@@ -846,3 +846,82 @@ func TestOfflineSyncClient_InitialDeviceSeqAndRestartPersistence(t *testing.T) {
 		}
 	})
 }
+
+func TestOfflineSyncClient_OpaqueSignedCursorRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	const (
+		cursor1 = "kbcur.v1.aabbccddee.500.10.0123456789abcdef0123456789abcdef"
+		cursor2 = "kbcur.v1.aabbccddee.501.11.fedcba9876543210fedcba9876543210"
+	)
+
+	var seenQueries []string
+	pullPage := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/sync/pull" {
+			http.NotFound(w, r)
+			return
+		}
+		seenQueries = append(seenQueries, r.URL.RawQuery)
+		pullPage++
+		w.Header().Set("Content-Type", "application/json")
+		if pullPage == 1 {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"changes": []map[string]any{{
+					"revision_id":   10,
+					"tx_id":         500,
+					"table_name":    "equipment",
+					"record_id":     "0195f020-0000-7000-8000-000000000001",
+					"op":            "insert",
+					"record_status": "active",
+					"observed_at":   "2026-12-28T00:00:00Z",
+					"payload":       map[string]any{"tag": "PUMP-47"},
+				}},
+				"cursor":          cursor1,
+				"next_cursor_xid": 500,
+				"next_cursor_rev": 10,
+				"safe_xmin":       502,
+				"has_more":        true,
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"changes":         []any{},
+			"cursor":          cursor2,
+			"next_cursor_xid": 501,
+			"next_cursor_rev": 11,
+			"safe_xmin":       503,
+			"has_more":        false,
+		})
+	}))
+	defer srv.Close()
+
+	client := New(srv.URL, "kb_pub_cursor_test")
+	store := NewMemorySyncStore()
+	sc, err := NewOfflineSyncClient(client, store, OfflineSyncOptions{
+		DeviceID: "cursor-device-1",
+	})
+	if err != nil {
+		t.Fatalf("NewOfflineSyncClient: %v", err)
+	}
+
+	rep, err := sc.SyncOnce(context.Background())
+	if err != nil {
+		t.Fatalf("SyncOnce: %v", err)
+	}
+	if len(seenQueries) != 2 {
+		t.Fatalf("expected 2 pull calls, got %d (%v)", len(seenQueries), seenQueries)
+	}
+	if !strings.Contains(seenQueries[0], "cursor_xid=0") || !strings.Contains(seenQueries[0], "cursor_rev=0") {
+		t.Fatalf("initial pull should start from (0,0), got %q", seenQueries[0])
+	}
+	if !strings.Contains(seenQueries[1], "cursor="+cursor1) {
+		t.Fatalf("second pull must pass opaque signed cursor verbatim, got %q", seenQueries[1])
+	}
+	if strings.Contains(seenQueries[1], "cursor_xid=") || strings.Contains(seenQueries[1], "cursor_rev=") {
+		t.Fatalf("second pull must not send bare numeric cursor_xid/cursor_rev when signed cursor is present: %q", seenQueries[1])
+	}
+	if rep.Cursor.Cursor != cursor2 || rep.Cursor.CursorXID != 501 || rep.Cursor.CursorRev != 11 {
+		t.Fatalf("unexpected final persisted cursor: %+v", rep.Cursor)
+	}
+}
