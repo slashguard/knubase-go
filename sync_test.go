@@ -2,12 +2,14 @@ package knubase
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,33 +17,161 @@ import (
 	"time"
 )
 
-var uuidv5Regexp = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+var uuidv7Regexp = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 
-func TestDeterministicRecordID_UUIDv5Convergence(t *testing.T) {
+func extractUUIDv7UnixMs(t *testing.T, id string) int64 {
+	t.Helper()
+	hexTs := strings.ReplaceAll(id[:13], "-", "")
+	ms, err := strconv.ParseInt(hexTs, 16, 64)
+	if err != nil {
+		t.Fatalf("parse UUIDv7 timestamp from %q: %v", id, err)
+	}
+	return ms
+}
+
+func TestGenerateUUIDv7_RFC9562FormatMonotonicAndTimestamp(t *testing.T) {
 	t.Parallel()
 
-	tenant := "11111111-2222-3333-4444-555555555555"
-	cabinetID := DeterministicRecordID(tenant, "tools", "EPC-9901")
-	androidID := DeterministicRecordID(" 11111111-2222-3333-4444-555555555555 ", "TOOLS", " epc-9901 ")
-
-	if !uuidv5Regexp.MatchString(cabinetID) {
-		t.Fatalf("expected RFC 4122 UUIDv5 format, got %q", cabinetID)
+	beforeMs := time.Now().UnixMilli()
+	const sequentialCount = 10_000
+	seen := make(map[string]struct{}, sequentialCount)
+	prev := ""
+	for i := 0; i < sequentialCount; i++ {
+		id, err := GenerateUUIDv7()
+		if err != nil {
+			t.Fatalf("GenerateUUIDv7()[%d] failed: %v", i, err)
+		}
+		if !uuidv7Regexp.MatchString(id) {
+			t.Fatalf("expected RFC 9562 UUIDv7 format, got %q", id)
+		}
+		if _, dup := seen[id]; dup {
+			t.Fatalf("duplicate UUIDv7 generated at index %d: %q", i, id)
+		}
+		seen[id] = struct{}{}
+		if prev != "" && id <= prev {
+			t.Fatalf("UUIDv7 not strictly monotonically increasing at index %d: prev=%q cur=%q", i, prev, id)
+		}
+		prev = id
 	}
-	if cabinetID != androidID {
-		t.Fatalf("expected RFID cabinet and Android scanner to converge on identical UUIDv5: %q != %q", cabinetID, androidID)
-	}
-	// Cross-SDK golden vector verified against sdks/js/src/sync.ts DeterministicRecordID.
-	const wantGolden = "af90c4c2-5796-59f3-9996-e09484bb528d"
-	if cabinetID != wantGolden {
-		t.Fatalf("cross-SDK UUIDv5 golden mismatch: got %q, want %q", cabinetID, wantGolden)
+	afterMs := time.Now().UnixMilli()
+
+	// Verify timestamp extractability (allowing small +ms rollover headroom for 10k calls).
+	lastMs := extractUUIDv7UnixMs(t, prev)
+	if lastMs < beforeMs || lastMs > afterMs+20 {
+		t.Fatalf("extracted UUIDv7 timestamp %d outside expected window [%d, %d]", lastMs, beforeMs, afterMs+20)
 	}
 
-	diffTenant := DeterministicRecordID("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "tools", "EPC-9901")
-	diffTable := DeterministicRecordID(tenant, "assets", "EPC-9901")
-	diffKey := DeterministicRecordID(tenant, "tools", "EPC-9902")
+	// Verify deterministic 12-bit counter wrap at 4095 increments timestamp by +1ms (matching PG18).
+	frozenMs := int64(1_765_000_000_000)
+	gen := &uuidv7Generator{
+		nowMs:  func() int64 { return frozenMs },
+		randFn: rand.Read,
+	}
+	firstFrozen, err := gen.generate()
+	if err != nil {
+		t.Fatalf("frozen generate #0: %v", err)
+	}
+	prevFrozen := firstFrozen
+	for i := 1; i < 5000; i++ {
+		cur, err := gen.generate()
+		if err != nil {
+			t.Fatalf("frozen generate #%d: %v", i, err)
+		}
+		if !uuidv7Regexp.MatchString(cur) {
+			t.Fatalf("frozen UUIDv7 invalid format: %q", cur)
+		}
+		if cur <= prevFrozen {
+			t.Fatalf("frozen UUIDv7 not strictly increasing at %d: prev=%q cur=%q", i, prevFrozen, cur)
+		}
+		prevFrozen = cur
+	}
+	wrappedMs := extractUUIDv7UnixMs(t, prevFrozen)
+	if wrappedMs <= frozenMs {
+		t.Fatalf("expected 12-bit counter wrap across 5000 same-ms calls to advance timestamp past %d, got %d", frozenMs, wrappedMs)
+	}
 
-	if cabinetID == diffTenant || cabinetID == diffTable || cabinetID == diffKey {
-		t.Fatalf("expected distinct UUIDs for different tenant/table/key inputs")
+	// Verify concurrency safety across 10,000 parallel calls (uniqueness + valid RFC 9562 format).
+	const workers = 10
+	const perWorker = 1000
+	var (
+		wg  sync.WaitGroup
+		mu  sync.Mutex
+		all = make(map[string]struct{}, workers*perWorker)
+	)
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			local := make([]string, 0, perWorker)
+			for i := 0; i < perWorker; i++ {
+				id, err := GenerateUUIDv7()
+				if err != nil {
+					t.Errorf("concurrent GenerateUUIDv7: %v", err)
+					return
+				}
+				if !uuidv7Regexp.MatchString(id) {
+					t.Errorf("concurrent UUIDv7 invalid format: %q", id)
+					return
+				}
+				local = append(local, id)
+			}
+			mu.Lock()
+			for _, id := range local {
+				if _, dup := all[id]; dup {
+					t.Errorf("concurrent duplicate UUIDv7: %q", id)
+				}
+				all[id] = struct{}{}
+			}
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+	if len(all) != workers*perWorker {
+		t.Fatalf("expected %d unique concurrent UUIDv7s, got %d", workers*perWorker, len(all))
+	}
+}
+
+func TestOfflineSyncClient_EnqueueDefaultsToUUIDv7(t *testing.T) {
+	t.Parallel()
+
+	store := NewMemorySyncStore()
+	client := New("http://127.0.0.1:1", "kb_pub_uuidv7_default")
+	syncClient, err := NewOfflineSyncClient(client, store, OfflineSyncOptions{
+		DeviceID: "scanner-uuidv7-01",
+	})
+	if err != nil {
+		t.Fatalf("NewOfflineSyncClient: %v", err)
+	}
+
+	ctx := context.Background()
+	for i := 0; i < 3; i++ {
+		if err := syncClient.EnqueueLocalMutation(ctx, SyncMutation{
+			Table:      "tools",
+			NaturalKey: fmt.Sprintf("EPC-AUTO-%d", i),
+			Op:         "insert",
+			Payload:    json.RawMessage(`{"auto":true}`),
+		}); err != nil {
+			t.Fatalf("EnqueueLocalMutation #%d: %v", i, err)
+		}
+	}
+
+	pending, err := store.PendingMutations(ctx, 10)
+	if err != nil {
+		t.Fatalf("PendingMutations: %v", err)
+	}
+	if len(pending) != 3 {
+		t.Fatalf("expected 3 pending mutations, got %d", len(pending))
+	}
+	for i, m := range pending {
+		if !uuidv7Regexp.MatchString(m.MutationID) {
+			t.Fatalf("pending[%d].MutationID = %q, want RFC 9562 UUIDv7", i, m.MutationID)
+		}
+		if !uuidv7Regexp.MatchString(m.RecordID) {
+			t.Fatalf("pending[%d].RecordID = %q, want RFC 9562 UUIDv7", i, m.RecordID)
+		}
+		if i > 0 && m.RecordID <= pending[i-1].RecordID {
+			t.Fatalf("expected monotonic default RecordID: %q <= %q", m.RecordID, pending[i-1].RecordID)
+		}
 	}
 }
 
@@ -121,8 +251,14 @@ func TestSQLCipherHelpers_RawKeyInitPragmasAndCrashSafeRotate(t *testing.T) {
 func TestOfflineSyncClient_PushBatchingCanonicalRemapAndIdempotency(t *testing.T) {
 	t.Parallel()
 
-	canonicalID := DeterministicRecordID("tenant-1", "tools", "EPC-9901")
-	provisionalID := "aaaaaaaa-0000-4000-8000-000000000001"
+	canonicalID, err := GenerateUUIDv7()
+	if err != nil {
+		t.Fatalf("GenerateUUIDv7(canonical): %v", err)
+	}
+	provisionalID, err := GenerateUUIDv7()
+	if err != nil {
+		t.Fatalf("GenerateUUIDv7(provisional): %v", err)
+	}
 
 	var (
 		mu         sync.Mutex
@@ -201,13 +337,16 @@ func TestOfflineSyncClient_PushBatchingCanonicalRemapAndIdempotency(t *testing.T
 
 	ctx := context.Background()
 	for i := 0; i < 205; i++ {
-		recID := fmt.Sprintf("bbbbbbbb-0000-4000-8000-%012d", i)
+		recID, err := GenerateUUIDv7()
+		if err != nil {
+			t.Fatalf("GenerateUUIDv7(%d): %v", i, err)
+		}
 		naturalKey := fmt.Sprintf("EPC-%04d", i)
 		if i == 0 {
 			recID = provisionalID
 			naturalKey = "EPC-9901"
 		}
-		err := syncClient.EnqueueLocalMutation(ctx, SyncMutation{
+		err = syncClient.EnqueueLocalMutation(ctx, SyncMutation{
 			MutationID:   fmt.Sprintf("mut-%d", i),
 			Table:        "tools",
 			RecordID:     recID,
@@ -279,7 +418,7 @@ func TestOfflineSyncClient_PullCursorAdvancementAndPagination(t *testing.T) {
 						RevisionID:   10,
 						TxID:         500,
 						TableName:    "tools",
-						RecordID:     "11111111-1111-5111-8111-111111111111",
+						RecordID:     "01951111-1111-7111-8111-111111111111",
 						NaturalKey:   "EPC-1001",
 						Op:           "insert",
 						RecordStatus: "active",
@@ -301,7 +440,7 @@ func TestOfflineSyncClient_PullCursorAdvancementAndPagination(t *testing.T) {
 						RevisionID:   11,
 						TxID:         502,
 						TableName:    "tools",
-						RecordID:     "22222222-2222-5222-8222-222222222222",
+						RecordID:     "01952222-2222-7222-8222-222222222222",
 						NaturalKey:   "EPC-1002",
 						Op:           "update",
 						RecordStatus: "active",
@@ -342,10 +481,10 @@ func TestOfflineSyncClient_PullCursorAdvancementAndPagination(t *testing.T) {
 	if savedCursor != (SyncCursor{CursorXID: 502, CursorRev: 11}) {
 		t.Fatalf("unexpected saved cursor: %+v", savedCursor)
 	}
-	if _, ok := store.Record("tools", "11111111-1111-5111-8111-111111111111"); !ok {
+	if _, ok := store.Record("tools", "01951111-1111-7111-8111-111111111111"); !ok {
 		t.Fatalf("expected first pulled record in local store")
 	}
-	if _, ok := store.Record("tools", "22222222-2222-5222-8222-222222222222"); !ok {
+	if _, ok := store.Record("tools", "01952222-2222-7222-8222-222222222222"); !ok {
 		t.Fatalf("expected second pulled record in local store")
 	}
 }
@@ -353,14 +492,20 @@ func TestOfflineSyncClient_PullCursorAdvancementAndPagination(t *testing.T) {
 func TestOfflineSyncClient_410GoneDrainsOutboxBeforeShadowResync(t *testing.T) {
 	t.Parallel()
 
+	scanID, err := GenerateUUIDv7()
+	if err != nil {
+		t.Fatalf("GenerateUUIDv7(scanID): %v", err)
+	}
+	snapRec, err := GenerateUUIDv7()
+	if err != nil {
+		t.Fatalf("GenerateUUIDv7(snapRec): %v", err)
+	}
 	var (
-		mu      sync.Mutex
-		events  []string
-		pushed  []string
-		store   = NewMemorySyncStore()
-		ctx     = context.Background()
-		scanID  = DeterministicRecordID("tenant-1", "tools", "EPC-OFFLINE-SCAN")
-		snapRec = DeterministicRecordID("tenant-1", "tools", "EPC-SNAPSHOT-01")
+		mu     sync.Mutex
+		events []string
+		pushed []string
+		store  = NewMemorySyncStore()
+		ctx    = context.Background()
 	)
 
 	// Start with an old cursor that has been garbage-collected on the server.
@@ -532,4 +677,172 @@ func TestOfflineSyncClient_410GoneWithoutCallbackReturnsResyncRequiredError(t *t
 	if !errors.As(err, &resyncErr) || resyncErr.MinValidCursorXID != 9001 {
 		t.Fatalf("expected MinValidCursorXID=9001, got %+v", resyncErr)
 	}
+}
+
+// plainLocalSyncStore wraps MemorySyncStore without exposing DeviceSeqStore so tests
+// can verify OfflineSyncOptions.InitialDeviceSeq independently of DeviceSeqStore.
+type plainLocalSyncStore struct {
+	inner *MemorySyncStore
+}
+
+func (p *plainLocalSyncStore) GetCursor(ctx context.Context) (SyncCursor, error) {
+	return p.inner.GetCursor(ctx)
+}
+func (p *plainLocalSyncStore) SaveCursor(ctx context.Context, c SyncCursor) error {
+	return p.inner.SaveCursor(ctx, c)
+}
+func (p *plainLocalSyncStore) EnqueueMutation(ctx context.Context, m SyncMutation) error {
+	return p.inner.EnqueueMutation(ctx, m)
+}
+func (p *plainLocalSyncStore) PendingMutations(ctx context.Context, limit int) ([]SyncMutation, error) {
+	return p.inner.PendingMutations(ctx, limit)
+}
+func (p *plainLocalSyncStore) MarkApplied(ctx context.Context, id string, res SyncPushResult) error {
+	return p.inner.MarkApplied(ctx, id, res)
+}
+func (p *plainLocalSyncStore) RemapCanonicalID(ctx context.Context, table, oldID, canonicalID string) error {
+	return p.inner.RemapCanonicalID(ctx, table, oldID, canonicalID)
+}
+func (p *plainLocalSyncStore) ApplyRemoteChanges(ctx context.Context, changes []SyncChange) error {
+	return p.inner.ApplyRemoteChanges(ctx, changes)
+}
+func (p *plainLocalSyncStore) SwapShadowSnapshot(ctx context.Context, snap []SyncChange, c SyncCursor) error {
+	return p.inner.SwapShadowSnapshot(ctx, snap, c)
+}
+
+func TestOfflineSyncClient_InitialDeviceSeqAndRestartPersistence(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	client := New("http://127.0.0.1:1", "kb_pub_deviceseq_test")
+
+	t.Run("InitialDeviceSeq continues monotonically N+1 N+2 across restart", func(t *testing.T) {
+		t.Parallel()
+		backed := NewMemorySyncStore()
+		store := &plainLocalSyncStore{inner: backed}
+
+		// First process lifetime: enqueue 3 mutations (seq 1, 2, 3).
+		sc1, err := NewOfflineSyncClient(client, store, OfflineSyncOptions{
+			DeviceID: "fleet-tablet-01",
+		})
+		if err != nil {
+			t.Fatalf("NewOfflineSyncClient #1: %v", err)
+		}
+		for i := 1; i <= 3; i++ {
+			if err := sc1.EnqueueLocalMutation(ctx, SyncMutation{
+				MutationID: fmt.Sprintf("pre-restart-%d", i),
+				Table:      "deliveries",
+				RecordID:   fmt.Sprintf("rec-%d", i),
+				Op:         "insert",
+			}); err != nil {
+				t.Fatalf("enqueue pre-restart %d: %v", i, err)
+			}
+		}
+		if got := sc1.DeviceSeq(); got != 3 {
+			t.Fatalf("sc1.DeviceSeq() = %d, want 3", got)
+		}
+
+		// Simulate process restart: reconstruct OfflineSyncClient with InitialDeviceSeq = 3.
+		sc2, err := NewOfflineSyncClient(client, store, OfflineSyncOptions{
+			DeviceID:         "fleet-tablet-01",
+			InitialDeviceSeq: sc1.DeviceSeq(),
+		})
+		if err != nil {
+			t.Fatalf("NewOfflineSyncClient #2: %v", err)
+		}
+		for i := 1; i <= 2; i++ {
+			if err := sc2.EnqueueLocalMutation(ctx, SyncMutation{
+				MutationID: fmt.Sprintf("post-restart-%d", i),
+				Table:      "deliveries",
+				RecordID:   fmt.Sprintf("rec-post-%d", i),
+				Op:         "update",
+			}); err != nil {
+				t.Fatalf("enqueue post-restart %d: %v", i, err)
+			}
+		}
+
+		pending, err := store.PendingMutations(ctx, 20)
+		if err != nil {
+			t.Fatalf("PendingMutations: %v", err)
+		}
+		wantSeqs := []int64{1, 2, 3, 4, 5}
+		if len(pending) != len(wantSeqs) {
+			t.Fatalf("pending len = %d, want %d", len(pending), len(wantSeqs))
+		}
+		for i, want := range wantSeqs {
+			if pending[i].DeviceSeq != want {
+				t.Fatalf("pending[%d].DeviceSeq = %d, want %d (all=%+v)", i, pending[i].DeviceSeq, want, pending)
+			}
+		}
+		if got := sc2.DeviceSeq(); got != 5 {
+			t.Fatalf("sc2.DeviceSeq() = %d, want 5", got)
+		}
+	})
+
+	t.Run("DeviceSeqStore automatically restores high-water mark on restart", func(t *testing.T) {
+		t.Parallel()
+		store := NewMemorySyncStore()
+
+		sc1, err := NewOfflineSyncClient(client, store, OfflineSyncOptions{
+			DeviceID:         "fleet-tablet-02",
+			InitialDeviceSeq: 40,
+		})
+		if err != nil {
+			t.Fatalf("NewOfflineSyncClient #1: %v", err)
+		}
+		if err := sc1.EnqueueLocalMutation(ctx, SyncMutation{
+			MutationID: "m-41",
+			Table:      "deliveries",
+			RecordID:   "r-41",
+			Op:         "insert",
+		}); err != nil {
+			t.Fatalf("enqueue m-41: %v", err)
+		}
+		if err := sc1.EnqueueLocalMutation(ctx, SyncMutation{
+			MutationID: "m-42",
+			Table:      "deliveries",
+			RecordID:   "r-42",
+			Op:         "insert",
+		}); err != nil {
+			t.Fatalf("enqueue m-42: %v", err)
+		}
+
+		// Reconstruct without InitialDeviceSeq: DeviceSeqStore restores 42 automatically.
+		sc2, err := NewOfflineSyncClient(client, store, OfflineSyncOptions{
+			DeviceID: "fleet-tablet-02",
+		})
+		if err != nil {
+			t.Fatalf("NewOfflineSyncClient #2: %v", err)
+		}
+		if err := sc2.EnqueueLocalMutation(ctx, SyncMutation{
+			MutationID: "m-43",
+			Table:      "deliveries",
+			RecordID:   "r-43",
+			Op:         "update",
+		}); err != nil {
+			t.Fatalf("enqueue m-43: %v", err)
+		}
+
+		pending, _ := store.PendingMutations(ctx, 10)
+		wantSeqs := []int64{41, 42, 43}
+		if len(pending) != len(wantSeqs) {
+			t.Fatalf("pending len = %d, want %d", len(pending), len(wantSeqs))
+		}
+		for i, want := range wantSeqs {
+			if pending[i].DeviceSeq != want {
+				t.Fatalf("pending[%d].DeviceSeq = %d, want %d", i, pending[i].DeviceSeq, want)
+			}
+		}
+	})
+
+	t.Run("rejects negative InitialDeviceSeq", func(t *testing.T) {
+		t.Parallel()
+		_, err := NewOfflineSyncClient(client, NewMemorySyncStore(), OfflineSyncOptions{
+			DeviceID:         "fleet-tablet-neg",
+			InitialDeviceSeq: -1,
+		})
+		if !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("expected ErrInvalidConfig for negative InitialDeviceSeq, got %v", err)
+		}
+	})
 }

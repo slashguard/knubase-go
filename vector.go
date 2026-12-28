@@ -41,7 +41,20 @@ type EnableExtensionResponse struct {
 }
 
 // VectorSearchRequest is the JSON request body for POST /v1/vector/search.
+//
+// Schema and privilege requirements:
+//   - POST /v1/vector/search executes inside a tenant-scoped READ ONLY transaction
+//     under the least-privilege internal PostgreSQL role `knubase_user_sql` with
+//     FORCE ROW LEVEL SECURITY enforced.
+//   - Prefer placing tenant vector tables in the `app` schema (Schema: "app"),
+//     where default privileges grant `knubase_app` and `knubase_user_sql` table access.
+//   - Schema defaults to "public" on the server when omitted. If a vector table is
+//     migrated into `public` (or via ADMIN_DATABASE_URL without default privileges),
+//     explicitly grant read access to `knubase_user_sql` in your migration:
+//     `GRANT SELECT ON TABLE public.<table_name> TO knubase_user_sql;`
 type VectorSearchRequest struct {
+	// Schema is the PostgreSQL schema containing Table ("app", "public", or "api").
+	// Defaults to "public" on the server when empty; prefer "app" for tenant vector tables.
 	Schema      string    `json:"schema,omitempty"`
 	Table       string    `json:"table"`
 	Column      string    `json:"column"`
@@ -150,6 +163,11 @@ func (c *Client) EnableExtension(ctx context.Context, name string) (*EnableExten
 }
 
 // VectorSearch invokes POST /v1/vector/search for parameterized pgvector similarity search.
+//
+// Queries execute under the least-privilege PostgreSQL role `knubase_user_sql` with
+// tenant FORCE ROW LEVEL SECURITY enforced. If the server returns HTTP 403 (SQLSTATE 42501)
+// on an admin-migrated table in `public`, either place tenant vector tables in the `app`
+// schema (Schema: "app") or run `GRANT SELECT ON TABLE <table> TO knubase_user_sql;`.
 func (c *Client) VectorSearch(ctx context.Context, searchReq VectorSearchRequest) (*VectorSearchResponse, error) {
 	if err := c.validateBase(); err != nil {
 		return nil, err

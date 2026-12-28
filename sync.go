@@ -3,7 +3,7 @@ package knubase
 import (
 	"bytes"
 	"context"
-	"crypto/sha1"
+	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -19,11 +19,6 @@ import (
 )
 
 const (
-	// SyncNamespaceUUID is the fixed RFC 4122 UUIDv5 namespace used by both the Go
-	// and TypeScript KnuBase SDKs so offline devices scanning the same natural key
-	// converge on the exact same deterministic record UUID.
-	SyncNamespaceUUID = "9f2c6a10-4b8e-4c7d-9a1b-3e5f7c2d8a41"
-
 	// MaxSyncPushBatchSize is the maximum number of mutations sent per POST /v1/sync/push request.
 	MaxSyncPushBatchSize = 200
 
@@ -35,13 +30,6 @@ const (
 )
 
 var (
-	syncNamespaceBytes = [16]byte{
-		0x9f, 0x2c, 0x6a, 0x10,
-		0x4b, 0x8e, 0x4c, 0x7d,
-		0x9a, 0x1b, 0x3e, 0x5f,
-		0x7c, 0x2d, 0x8a, 0x41,
-	}
-
 	// ErrInvalidSQLCipherKey is returned when a SQLCipher raw DEK is not 32 non-zero bytes.
 	ErrInvalidSQLCipherKey = errors.New("knubaseclient: SQLCipher DEK must be exactly 32 non-zero bytes")
 
@@ -66,32 +54,74 @@ func (e *ResyncRequiredError) Unwrap() error {
 	return ErrResyncRequired
 }
 
-// DeterministicRecordID computes an RFC 4122 UUIDv5 (SHA-1) from the KnuBase sync namespace
-// and "<tenantID>|<tableName>|<normalizedKey>". Offline RFID tool cabinets and mobile devices
-// scanning the same natural key (e.g. "EPC-9901") automatically converge on the exact same UUID.
-func DeterministicRecordID(tenantID, tableName, naturalKey string) string {
-	normTenant := strings.ToLower(strings.TrimSpace(tenantID))
-	normTable := strings.ToLower(strings.TrimSpace(tableName))
-	normKey := strings.ToLower(strings.TrimSpace(naturalKey))
+type uuidv7Generator struct {
+	mu     sync.Mutex
+	lastMs int64
+	seq    uint16 // 12-bit monotonic counter (0..4095)
+	nowMs  func() int64
+	randFn func([]byte) (int, error)
+}
 
-	h := sha1.New()
-	_, _ = h.Write(syncNamespaceBytes[:])
-	_, _ = io.WriteString(h, normTenant)
-	_, _ = io.WriteString(h, "|")
-	_, _ = io.WriteString(h, normTable)
-	_, _ = io.WriteString(h, "|")
-	_, _ = io.WriteString(h, normKey)
-	sum := h.Sum(nil)
+var defaultUUIDv7Gen = &uuidv7Generator{
+	nowMs:  func() int64 { return time.Now().UnixMilli() },
+	randFn: rand.Read,
+}
+
+func (g *uuidv7Generator) generate() (string, error) {
+	var rb [10]byte
+	if _, err := g.randFn(rb[:]); err != nil {
+		return "", fmt.Errorf("knubaseclient: generate uuidv7 entropy: %w", err)
+	}
+
+	g.mu.Lock()
+	now := g.nowMs()
+	if now < 0 {
+		now = 0
+	}
+	if now > g.lastMs {
+		g.lastMs = now
+		// Seed 12-bit monotonic sequence with 11-bit CSPRNG value (MSB=0 guard bit per RFC 9562 §6.2).
+		g.seq = (uint16(rb[0]&0x07) << 8) | uint16(rb[1])
+	} else {
+		g.seq++
+		if g.seq > 0x0fff {
+			g.lastMs++
+			g.seq = 0
+		}
+	}
+	ts := uint64(g.lastMs)
+	seq := g.seq
+	g.mu.Unlock()
 
 	var u [16]byte
-	copy(u[:], sum[:16])
-	// RFC 4122 version 5 (SHA-1) and variant 1 (10xxxxxx).
-	u[6] = (u[6] & 0x0f) | 0x50
-	u[8] = (u[8] & 0x3f) | 0x80
+	// 48-bit big-endian Unix epoch milliseconds (bytes 0..5).
+	u[0] = byte(ts >> 40)
+	u[1] = byte(ts >> 32)
+	u[2] = byte(ts >> 24)
+	u[3] = byte(ts >> 16)
+	u[4] = byte(ts >> 8)
+	u[5] = byte(ts)
+	// Version 7 (0111) + 12-bit monotonic sub-ms sequence (rand_a, bytes 6..7).
+	u[6] = byte((seq>>8)&0x0f) | 0x70
+	u[7] = byte(seq & 0xff)
+	// RFC 9562 variant 10xx + 62 bits of CSPRNG (rand_b, bytes 8..15).
+	u[8] = (rb[2] & 0x3f) | 0x80
+	copy(u[9:16], rb[3:10])
 
 	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
 		u[0:4], u[4:6], u[6:8], u[8:10], u[10:16],
-	)
+	), nil
+}
+
+// GenerateUUIDv7 generates a concurrency-safe, strictly monotonic RFC 9562 Section 5.7 UUIDv7
+// matching PostgreSQL 18 uuidv7() semantics: 48-bit big-endian Unix epoch ms, version 7 +
+// 12-bit monotonic counter (advancing timestamp +1ms on 4095 wrap), variant 10, and 62 bits
+// of crypto/rand entropy.
+//
+// Offline devices generate local UUIDv7 record_ids independently and include natural_key so
+// KnuBase converges duplicates canonically via merged_into_canonical + RemapCanonicalID.
+func GenerateUUIDv7() (string, error) {
+	return defaultUUIDv7Gen.generate()
 }
 
 func validateDEK32(dek32Bytes []byte) (string, error) {
@@ -372,6 +402,12 @@ func (c *Client) PullSync(ctx context.Context, opts SyncPullOptions) (*SyncPullR
 
 // LocalSyncStore abstracts local encrypted storage (e.g. SQLCipher on Android/Linux edge devices)
 // for OfflineSyncClient.
+//
+// DeviceSeq persistence across process restarts:
+// Durable implementations should either implement the optional DeviceSeqStore interface
+// (automatically detected by NewOfflineSyncClient via type assertion) or pass the last
+// durable sequence number via OfflineSyncOptions.InitialDeviceSeq on startup so newly
+// enqueued mutations continue monotonically (N+1, N+2, ...) instead of reusing 1, 2, 3....
 type LocalSyncStore interface {
 	GetCursor(ctx context.Context) (SyncCursor, error)
 	SaveCursor(ctx context.Context, cursor SyncCursor) error
@@ -383,6 +419,19 @@ type LocalSyncStore interface {
 	SwapShadowSnapshot(ctx context.Context, snapshot []SyncChange, cursor SyncCursor) error
 }
 
+// DeviceSeqStore is an optional interface that a durable LocalSyncStore may implement
+// to persist and restore OfflineSyncClient's monotonic per-device DeviceSeq counter
+// across process restarts.
+//
+// When NewOfflineSyncClient detects that store implements DeviceSeqStore, it invokes
+// LoadDeviceSeq once at startup and seeds the counter to max(loaded, InitialDeviceSeq).
+// Whenever EnqueueLocalMutation allocates or observes a higher DeviceSeq, it persists
+// the new high-water mark via SaveDeviceSeq.
+type DeviceSeqStore interface {
+	LoadDeviceSeq(ctx context.Context) (int64, error)
+	SaveDeviceSeq(ctx context.Context, seq int64) error
+}
+
 // OfflineSyncOptions configures OfflineSyncClient.
 type OfflineSyncOptions struct {
 	DeviceID      string
@@ -391,8 +440,16 @@ type OfflineSyncOptions struct {
 	Table         string
 	PushBatchSize int
 	PullLimit     int
-	Now           func() time.Time
-	MonoMs        func() int64
+	// InitialDeviceSeq seeds the per-device monotonic DeviceSeq counter used by
+	// EnqueueLocalMutation when SyncMutation.DeviceSeq == 0. Durable offline workers
+	// that do not implement DeviceSeqStore should persist OfflineSyncClient.DeviceSeq()
+	// (or MAX(device_seq) from their local SQLCipher outbox/meta table) and pass it here
+	// on restart so new mutations continue at InitialDeviceSeq+1, InitialDeviceSeq+2, ...
+	// rather than resetting to 1. If store also implements DeviceSeqStore, the higher of
+	// InitialDeviceSeq and LoadDeviceSeq is used. Must be >= 0.
+	InitialDeviceSeq int64
+	Now              func() time.Time
+	MonoMs           func() int64
 	// OnResyncRequired is invoked after draining any remaining local outbox when
 	// GET /v1/sync/pull returns HTTP 410 Gone (resync_required).
 	OnResyncRequired func(ctx context.Context, minValidCursorXID int64) (SyncSnapshot, error)
@@ -402,6 +459,7 @@ type OfflineSyncOptions struct {
 type OfflineSyncClient struct {
 	client        *Client
 	store         LocalSyncStore
+	seqStore      DeviceSeqStore
 	deviceID      string
 	deviceBootID  string
 	sameBoot      bool
@@ -412,8 +470,10 @@ type OfflineSyncClient struct {
 	monoMsFn      func() int64
 	onResync      func(ctx context.Context, minValidCursorXID int64) (SyncSnapshot, error)
 
-	startedAt time.Time
-	deviceSeq atomic.Int64
+	startedAt    time.Time
+	deviceSeq    atomic.Int64
+	seqPersistMu sync.Mutex
+	lastSavedSeq int64
 }
 
 // NewOfflineSyncClient constructs an OfflineSyncClient backed by client and store.
@@ -427,6 +487,9 @@ func NewOfflineSyncClient(client *Client, store LocalSyncStore, opts OfflineSync
 	deviceID := strings.TrimSpace(opts.DeviceID)
 	if deviceID == "" {
 		return nil, fmt.Errorf("%w: device_id is required", ErrInvalidConfig)
+	}
+	if opts.InitialDeviceSeq < 0 {
+		return nil, fmt.Errorf("%w: initial_device_seq must be >= 0", ErrInvalidConfig)
 	}
 	bootID := strings.TrimSpace(opts.DeviceBootID)
 	if bootID == "" {
@@ -447,6 +510,21 @@ func NewOfflineSyncClient(client *Client, store LocalSyncStore, opts OfflineSync
 		pullLimit = MaxSyncPullLimit
 	}
 
+	initialSeq := opts.InitialDeviceSeq
+	seqStore, _ := store.(DeviceSeqStore)
+	if seqStore != nil {
+		loadedSeq, err := seqStore.LoadDeviceSeq(context.Background())
+		if err != nil {
+			return nil, fmt.Errorf("load initial device_seq: %w", err)
+		}
+		if loadedSeq < 0 {
+			return nil, fmt.Errorf("%w: stored device_seq must be >= 0 (got %d)", ErrInvalidConfig, loadedSeq)
+		}
+		if loadedSeq > initialSeq {
+			initialSeq = loadedSeq
+		}
+	}
+
 	startedAt := time.Now()
 	nowFn := opts.Now
 	if nowFn == nil {
@@ -457,9 +535,10 @@ func NewOfflineSyncClient(client *Client, store LocalSyncStore, opts OfflineSync
 		monoMsFn = func() int64 { return time.Since(startedAt).Milliseconds() }
 	}
 
-	return &OfflineSyncClient{
+	sc := &OfflineSyncClient{
 		client:        client,
 		store:         store,
+		seqStore:      seqStore,
 		deviceID:      deviceID,
 		deviceBootID:  bootID,
 		sameBoot:      sameBoot,
@@ -470,12 +549,55 @@ func NewOfflineSyncClient(client *Client, store LocalSyncStore, opts OfflineSync
 		monoMsFn:      monoMsFn,
 		onResync:      opts.OnResyncRequired,
 		startedAt:     startedAt,
-	}, nil
+		lastSavedSeq:  initialSeq,
+	}
+	sc.deviceSeq.Store(initialSeq)
+	return sc, nil
 }
 
-// EnqueueLocalMutation populates missing timestamp/monotonic/sequence fields and
-// persists the mutation in the local outbox.
+// DeviceSeq returns the current monotonic per-device sequence high-water mark.
+// Callers that do not implement DeviceSeqStore can persist this value and pass it
+// back into OfflineSyncOptions.InitialDeviceSeq on restart.
+func (s *OfflineSyncClient) DeviceSeq() int64 {
+	if s == nil {
+		return 0
+	}
+	return s.deviceSeq.Load()
+}
+
+func (s *OfflineSyncClient) advanceDeviceSeq(seq int64) {
+	for {
+		cur := s.deviceSeq.Load()
+		if seq <= cur {
+			return
+		}
+		if s.deviceSeq.CompareAndSwap(cur, seq) {
+			return
+		}
+	}
+}
+
+// EnqueueLocalMutation populates missing UUIDv7 IDs, timestamp/monotonic/sequence fields and
+// persists the mutation in the local outbox. If store implements DeviceSeqStore,
+// the monotonic DeviceSeq high-water mark is persisted via SaveDeviceSeq.
 func (s *OfflineSyncClient) EnqueueLocalMutation(ctx context.Context, m SyncMutation) error {
+	if m.DeviceSeq < 0 {
+		return fmt.Errorf("%w: device_seq must be >= 0", ErrInvalidConfig)
+	}
+	if strings.TrimSpace(m.MutationID) == "" {
+		id, err := GenerateUUIDv7()
+		if err != nil {
+			return fmt.Errorf("generate mutation_id: %w", err)
+		}
+		m.MutationID = id
+	}
+	if strings.TrimSpace(m.RecordID) == "" {
+		id, err := GenerateUUIDv7()
+		if err != nil {
+			return fmt.Errorf("generate record_id: %w", err)
+		}
+		m.RecordID = id
+	}
 	if strings.TrimSpace(m.ObservedAt) == "" {
 		m.ObservedAt = s.nowFn().UTC().Format(time.RFC3339Nano)
 	}
@@ -484,11 +606,35 @@ func (s *OfflineSyncClient) EnqueueLocalMutation(ctx context.Context, m SyncMuta
 	}
 	if m.DeviceSeq == 0 {
 		m.DeviceSeq = s.deviceSeq.Add(1)
+	} else {
+		s.advanceDeviceSeq(m.DeviceSeq)
 	}
 	if len(bytes.TrimSpace(m.Payload)) == 0 {
 		m.Payload = json.RawMessage(`{}`)
 	}
-	return s.store.EnqueueMutation(ctx, m)
+	if err := s.store.EnqueueMutation(ctx, m); err != nil {
+		return err
+	}
+	if s.seqStore != nil {
+		s.seqPersistMu.Lock()
+		highWater := s.deviceSeq.Load()
+		if m.DeviceSeq > highWater {
+			highWater = m.DeviceSeq
+		}
+		if highWater > s.lastSavedSeq {
+			err := s.seqStore.SaveDeviceSeq(ctx, highWater)
+			if err == nil {
+				s.lastSavedSeq = highWater
+			}
+			s.seqPersistMu.Unlock()
+			if err != nil {
+				return fmt.Errorf("save device_seq: %w", err)
+			}
+		} else {
+			s.seqPersistMu.Unlock()
+		}
+	}
+	return nil
 }
 
 func (s *OfflineSyncClient) drainOutbox(ctx context.Context, report *SyncReport) error {
@@ -647,14 +793,15 @@ type LocalRecord struct {
 }
 
 // MemorySyncStore is a concurrency-safe in-memory reference implementation of LocalSyncStore
-// intended for tests and lightweight clients.
+// (and optional DeviceSeqStore) intended for tests and lightweight clients.
 type MemorySyncStore struct {
-	mu      sync.RWMutex
-	cursor  SyncCursor
-	outbox  []SyncMutation
-	applied map[string]SyncPushResult
-	records map[string]map[string]LocalRecord // table -> recordID -> LocalRecord
-	remaps  map[string]string                 // "table:oldID" -> canonicalID
+	mu        sync.RWMutex
+	cursor    SyncCursor
+	deviceSeq int64
+	outbox    []SyncMutation
+	applied   map[string]SyncPushResult
+	records   map[string]map[string]LocalRecord // table -> recordID -> LocalRecord
+	remaps    map[string]string                 // "table:oldID" -> canonicalID
 }
 
 // NewMemorySyncStore constructs an empty MemorySyncStore.
@@ -675,6 +822,23 @@ func (m *MemorySyncStore) GetCursor(_ context.Context) (SyncCursor, error) {
 func (m *MemorySyncStore) SaveCursor(_ context.Context, cursor SyncCursor) error {
 	m.mu.Lock()
 	m.cursor = cursor
+	m.mu.Unlock()
+	return nil
+}
+
+// LoadDeviceSeq implements DeviceSeqStore, returning the persisted monotonic DeviceSeq high-water mark.
+func (m *MemorySyncStore) LoadDeviceSeq(_ context.Context) (int64, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.deviceSeq, nil
+}
+
+// SaveDeviceSeq implements DeviceSeqStore, monotonically advancing the persisted DeviceSeq high-water mark.
+func (m *MemorySyncStore) SaveDeviceSeq(_ context.Context, seq int64) error {
+	m.mu.Lock()
+	if seq > m.deviceSeq {
+		m.deviceSeq = seq
+	}
 	m.mu.Unlock()
 	return nil
 }

@@ -28,17 +28,25 @@ var (
 	safeSegmentRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$`)
 )
 
-// APIError represents an HTTP or JSON-RPC error returned by KnuBase.
+// APIError represents an HTTP, RFC 7807/9457 Problem Details, or JSON-RPC error returned by KnuBase.
 type APIError struct {
 	StatusCode int
 	Code       int
 	Message    string
 	Body       string
+	Type       string
+	Title      string
+	Detail     string
+	SQLState   string
+	Instance   string
 }
 
 func (e *APIError) Error() string {
 	if e.Code != 0 {
 		return fmt.Sprintf("knubase api error (status=%d, code=%d): %s", e.StatusCode, e.Code, e.Message)
+	}
+	if e.SQLState != "" {
+		return fmt.Sprintf("knubase api error (status=%d, sqlstate=%s): %s", e.StatusCode, e.SQLState, e.Message)
 	}
 	return fmt.Sprintf("knubase api error (status=%d): %s", e.StatusCode, e.Message)
 }
@@ -91,6 +99,15 @@ func WithRetryDelay(d time.Duration) Option {
 	}
 }
 
+// WithAccessToken configures an initial bearer session/JWT token on New(...).
+// For multi-tenant servers sharing one base *Client across concurrent HTTP requests,
+// call baseClient.WithAccessToken(userJWT) per request instead of mutating a shared client.
+func WithAccessToken(token string) Option {
+	return func(c *Client) {
+		c.accessToken = strings.TrimSpace(token)
+	}
+}
+
 // Client is a zero-dependency, concurrency-safe Go client for the KnuBase HTTP API.
 type Client struct {
 	baseURL       string
@@ -122,10 +139,38 @@ func New(baseURL, apiKey string, opts ...Option) *Client {
 }
 
 // SetAccessToken sets or clears a bearer session/JWT token that takes precedence over apiKey.
+// For concurrent multi-tenant request handlers sharing a base *Client, prefer
+// WithAccessToken(token) so per-request credentials cannot cross-contaminate goroutines.
 func (c *Client) SetAccessToken(token string) {
 	c.mu.Lock()
 	c.accessToken = strings.TrimSpace(token)
 	c.mu.Unlock()
+}
+
+// WithAccessToken returns a concurrency-safe shallow clone of c that shares the
+// underlying *http.Client (preserving HTTP keep-alive connection pooling) and
+// configuration (baseURL, apiKey, tenantSlug, sseRetryDelay), but carries its own
+// independent bearer session/JWT token.
+//
+// Example multi-tenant HTTP handler pattern:
+//
+//	reqClient := baseClient.WithAccessToken(userJWT)
+//	out, err := knubase.RPC[TransferResult](r.Context(), reqClient, "transfer_funds_v1", args)
+//
+// Passing an empty or whitespace-only token clears the bearer token on the clone
+// (falling back to apiKey) without modifying c. Returns nil if c is nil.
+func (c *Client) WithAccessToken(token string) *Client {
+	if c == nil {
+		return nil
+	}
+	return &Client{
+		baseURL:       c.baseURL,
+		apiKey:        c.apiKey,
+		tenantSlug:    c.tenantSlug,
+		httpClient:    c.httpClient,
+		sseRetryDelay: c.sseRetryDelay,
+		accessToken:   strings.TrimSpace(token),
+	}
 }
 
 // AccessToken returns the current bearer session/JWT token, if set.
@@ -508,15 +553,39 @@ func (c *Client) MCPCall(ctx context.Context, tool string, args any) (*MCPToolRe
 
 func decodeAPIError(status int, body []byte) *APIError {
 	var parsed struct {
-		Error string `json:"error"`
+		Error    json.RawMessage `json:"error"`
+		Type     string          `json:"type"`
+		Title    string          `json:"title"`
+		Detail   string          `json:"detail"`
+		SQLState string          `json:"sqlstate"`
+		Instance string          `json:"instance"`
 	}
-	msg := http.StatusText(status)
-	if err := json.Unmarshal(body, &parsed); err == nil && strings.TrimSpace(parsed.Error) != "" {
-		msg = parsed.Error
-	}
-	return &APIError{
+	apiErr := &APIError{
 		StatusCode: status,
-		Message:    msg,
+		Message:    http.StatusText(status),
 		Body:       string(body),
 	}
+	if err := json.Unmarshal(body, &parsed); err == nil {
+		apiErr.Type = strings.TrimSpace(parsed.Type)
+		apiErr.Title = strings.TrimSpace(parsed.Title)
+		apiErr.Detail = strings.TrimSpace(parsed.Detail)
+		apiErr.SQLState = strings.TrimSpace(parsed.SQLState)
+		apiErr.Instance = strings.TrimSpace(parsed.Instance)
+
+		var errStr string
+		if len(parsed.Error) > 0 {
+			_ = json.Unmarshal(parsed.Error, &errStr)
+			errStr = strings.TrimSpace(errStr)
+		}
+
+		switch {
+		case apiErr.Detail != "":
+			apiErr.Message = apiErr.Detail
+		case errStr != "":
+			apiErr.Message = errStr
+		case apiErr.Title != "":
+			apiErr.Message = apiErr.Title
+		}
+	}
+	return apiErr
 }
