@@ -261,3 +261,123 @@ func TestMCPCall_JSONRPC2AndConcurrency(t *testing.T) {
 		t.Fatalf("expected JSON-RPC -32602 *APIError, got %v", err)
 	}
 }
+
+func TestAPIError_RFC7807ProblemJSONParsing(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/rpc/transfer_funds_v1":
+			w.Header().Set("Content-Type", "application/problem+json")
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"type":     "https://knubase.dev/problems/business_rule_violation",
+				"title":    "Unprocessable Entity",
+				"status":   422,
+				"detail":   "insufficient_funds: available 10000, requested 99999999",
+				"sqlstate": "P0001",
+				"instance": "/v1/rpc/transfer_funds_v1",
+			})
+		case "/v1/rpc/title_only_v1":
+			w.Header().Set("Content-Type", "application/problem+json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"type":   "about:blank",
+				"title":  "Rate Limit Exceeded",
+				"status": 429,
+			})
+		default:
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte("plain text upstream error"))
+		}
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL, "kb_pub_problem_test")
+
+	_, err := RPC[map[string]any](context.Background(), c, "transfer_funds_v1", nil)
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		t.Fatalf("expected *APIError, got %T (%v)", err, err)
+	}
+	if apiErr.StatusCode != http.StatusUnprocessableEntity ||
+		apiErr.Type != "https://knubase.dev/problems/business_rule_violation" ||
+		apiErr.Title != "Unprocessable Entity" ||
+		apiErr.Detail != "insufficient_funds: available 10000, requested 99999999" ||
+		apiErr.SQLState != "P0001" ||
+		apiErr.Instance != "/v1/rpc/transfer_funds_v1" ||
+		apiErr.Message != "insufficient_funds: available 10000, requested 99999999" {
+		t.Fatalf("unexpected RFC 7807 APIError: %+v", apiErr)
+	}
+
+	_, err = RPC[map[string]any](context.Background(), c, "title_only_v1", nil)
+	var titleErr *APIError
+	if !errors.As(err, &titleErr) || titleErr.Message != "Rate Limit Exceeded" || titleErr.Title != "Rate Limit Exceeded" {
+		t.Fatalf("expected title fallback APIError, got %+v (%v)", titleErr, err)
+	}
+
+	_, err = RPC[map[string]any](context.Background(), c, "plain_502_v1", nil)
+	var plainErr *APIError
+	if !errors.As(err, &plainErr) || plainErr.StatusCode != http.StatusBadGateway || plainErr.Message != http.StatusText(http.StatusBadGateway) {
+		t.Fatalf("expected status text fallback APIError, got %+v (%v)", plainErr, err)
+	}
+}
+
+func TestClient_WithAccessTokenConcurrencySafeClone(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"auth":   r.Header.Get("Authorization"),
+			"apikey": r.Header.Get("X-API-Key"),
+			"tenant": r.Header.Get("X-Tenant-Slug"),
+		})
+	}))
+	defer srv.Close()
+
+	sharedHC := &http.Client{Timeout: 10 * time.Second}
+	base := New(srv.URL, "kb_pub_shared_base", WithHTTPClient(sharedHC), WithTenantSlug("acme"), WithAccessToken("base-jwt"))
+
+	var wg sync.WaitGroup
+	for i := range 16 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			tok := fmt.Sprintf("tenant-jwt-%d", idx)
+			reqClient := base.WithAccessToken(tok)
+			if reqClient == base {
+				t.Errorf("expected distinct cloned *Client")
+				return
+			}
+			if reqClient.httpClient != sharedHC {
+				t.Errorf("expected cloned client to share underlying *http.Client")
+				return
+			}
+			res, err := RPC[map[string]string](context.Background(), reqClient, "whoami_v1", nil)
+			if err != nil {
+				t.Errorf("goroutine %d RPC failed: %v", idx, err)
+				return
+			}
+			if res["auth"] != "Bearer "+tok || res["apikey"] != "kb_pub_shared_base" || res["tenant"] != "acme" {
+				t.Errorf("goroutine %d cross-contamination: %+v", idx, res)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	// Base client token must remain untouched.
+	if got := base.AccessToken(); got != "base-jwt" {
+		t.Fatalf("base access token mutated: got %q, want %q", got, "base-jwt")
+	}
+
+	// Empty token clears bearer override on clone so it falls back to apiKey.
+	cleared := base.WithAccessToken("")
+	res, err := RPC[map[string]string](context.Background(), cleared, "whoami_v1", nil)
+	if err != nil {
+		t.Fatalf("cleared clone RPC failed: %v", err)
+	}
+	if res["auth"] != "Bearer kb_pub_shared_base" {
+		t.Fatalf("expected apiKey fallback on empty token clone, got %+v", res)
+	}
+}

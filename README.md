@@ -9,7 +9,7 @@ Official zero-dependency Go SDK, authentication/authorization middleware, Edge F
 ## Install the Go SDK
 
 ```bash
-go get github.com/slashguard/knubase-go@v0.3.3
+go get github.com/slashguard/knubase-go@v0.3.6
 ```
 
 Zero external dependencies — pure Go standard library.
@@ -18,7 +18,7 @@ Zero external dependencies — pure Go standard library.
 
 | Import Path | Purpose |
 |---|---|
-| `github.com/slashguard/knubase-go` | Typed allowlisted `RPC[T]`, durable `SubscribeSSE`, Realtime Presence & Broadcast, Offline-First Sync (`OfflineSyncClient`, UUIDv5 `DeterministicRecordID`, SQLCipher helpers), `pgvector` search, and Hosted MCP (`MCPCall`). |
+| `github.com/slashguard/knubase-go` | Typed allowlisted `RPC[T]`, per-request `WithAccessToken`, RFC 7807/9457 `APIError`, durable `SubscribeSSE`, Realtime Presence & Broadcast, Offline-First Sync (`OfflineSyncClient`, monotonic RFC 9562 UUIDv7 `GenerateUUIDv7`, `DeviceSeqStore`, SQLCipher helpers), `pgvector` search, and Hosted MCP (`MCPCall`). |
 | `github.com/slashguard/knubase-go/kbauth` | Fail-closed KnuBase Auth & Cedar RBAC middleware (`Client`, `Provider`, `Middleware`, `RequireAuthz`, `ProxyAuth`, `MountAuthRoutes`) plus local Ed25519 JWKS JWT verification (`JWKSVerifier`, `JWTMiddleware`). |
 | `github.com/slashguard/knubase-go/edge` | Go WASM SDK for KnuBase Edge Functions (`edge.Serve`, `edge.SQL`, `edge.Secret`, `edge.Fetch`, `edge.Log`). |
 
@@ -136,8 +136,8 @@ curl -fsSL https://github.com/slashguard/knubase-go/releases/latest/download/ins
 Pin a specific release or custom install directory:
 
 ```bash
-curl -fsSL https://github.com/slashguard/knubase-go/releases/download/v0.3.3/install.sh | \
-  KNUBASE_VERSION=v0.3.3 KNUBASE_INSTALL_DIR="$HOME/.local/bin" sh
+curl -fsSL https://github.com/slashguard/knubase-go/releases/download/v0.3.6/install.sh | \
+  KNUBASE_VERSION=v0.3.6 KNUBASE_INSTALL_DIR="$HOME/.local/bin" sh
 ```
 
 Verify installation:
