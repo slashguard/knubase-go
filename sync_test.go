@@ -1,11 +1,13 @@
 package knubase
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -966,4 +968,550 @@ func TestMemorySyncStore_SwapShadowSnapshotPreservesPendingOutboxOverlay(t *test
 	if string(rec.Payload) != `{"title":"on-site note"}` {
 		t.Fatalf("unexpected overlaid payload: %s", string(rec.Payload))
 	}
+}
+
+func TestL37_RejectedMutationsReconcileAcrossSyncs(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	t.Run("rejected insert on server_authoritative disappears immediately and across second sync", func(t *testing.T) {
+		t.Parallel()
+
+		var pushCalls, pullCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == "/v1/sync/push":
+				pushCalls.Add(1)
+				var req SyncPushRequest
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				results := make([]SyncPushResult, 0, len(req.Mutations))
+				for _, m := range req.Mutations {
+					results = append(results, SyncPushResult{
+						MutationID: m.MutationID,
+						Status:     "rejected_server_authoritative",
+						ConflictID: "conf-l37-insert",
+						Detail:     "server_authoritative policy rejected insert",
+					})
+				}
+				_ = json.NewEncoder(w).Encode(SyncPushResponse{
+					Results:   results,
+					ServerNow: time.Now().UTC().Format(time.RFC3339),
+				})
+			case r.Method == http.MethodGet && r.URL.Path == "/v1/sync/pull":
+				pullCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(SyncPullResponse{
+					Changes:       []SyncChange{},
+					Cursor:        "kbcur.v1.t1.10.0.sig",
+					NextCursorXID: 10,
+					NextCursorRev: 0,
+					SafeXMin:      10,
+					HasMore:       false,
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		store := NewMemorySyncStore()
+		var observed []SyncConflictEvent
+		sc, err := NewOfflineSyncClient(New(srv.URL, "kb_pub_l37"), store, OfflineSyncOptions{
+			DeviceID: "audit-go",
+			Table:    "approvals",
+			OnConflict: func(_ context.Context, evt SyncConflictEvent) {
+				observed = append(observed, evt)
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewOfflineSyncClient: %v", err)
+		}
+
+		recID, err := GenerateUUIDv7()
+		if err != nil {
+			t.Fatalf("GenerateUUIDv7: %v", err)
+		}
+		if err := sc.EnqueueLocalMutation(ctx, SyncMutation{
+			Table:    "approvals",
+			RecordID: recID,
+			Op:       "insert",
+			Payload:  json.RawMessage(`{"quantity":3}`),
+		}); err != nil {
+			t.Fatalf("EnqueueLocalMutation: %v", err)
+		}
+		if _, visible := store.Record("approvals", recID); !visible {
+			t.Fatalf("expected optimistic local insert to be visible before sync")
+		}
+
+		rep1, err := sc.SyncOnce(ctx)
+		if err != nil {
+			t.Fatalf("first SyncOnce: %v", err)
+		}
+		if rep1.Rejected != 1 || store.PendingCount() != 0 {
+			t.Fatalf("expected rejected=1 pending=0, got rep=%+v pending=%d", rep1, store.PendingCount())
+		}
+		if rec, visible := store.Record("approvals", recID); visible {
+			t.Fatalf("L37 regression: rejected insert remained visible in local store: %+v", rec)
+		}
+		conflicts := store.Conflicts("approvals")
+		if len(conflicts) != 1 || conflicts[0].Result.Status != "rejected_server_authoritative" || conflicts[0].CurrentRecord != nil {
+			t.Fatalf("expected recorded conflict with CurrentRecord=nil, got %+v", conflicts)
+		}
+		if len(observed) != 1 || observed[0].Result.ConflictID != "conf-l37-insert" {
+			t.Fatalf("expected OnConflict callback with conf-l37-insert, got %+v", observed)
+		}
+
+		// Second ordinary sync (0 pulled changes) must keep rejected insert absent.
+		rep2, err := sc.SyncOnce(ctx)
+		if err != nil {
+			t.Fatalf("second SyncOnce: %v", err)
+		}
+		if rep2.Pulled != 0 {
+			t.Fatalf("expected pulled=0 on second sync, got %d", rep2.Pulled)
+		}
+		if rec, visible := store.Record("approvals", recID); visible {
+			t.Fatalf("L37 regression: rejected insert visible after second sync: %+v", rec)
+		}
+		if pushCalls.Load() != 1 || pullCalls.Load() != 2 {
+			t.Fatalf("unexpected call counts: push=%d pull=%d", pushCalls.Load(), pullCalls.Load())
+		}
+	})
+
+	t.Run("rejected update and delete restore server baseline and preserve later queued edits", func(t *testing.T) {
+		t.Parallel()
+
+		updID := "01950000-0000-7000-8000-000000000001"
+		delID := "01950000-0000-7000-8000-000000000002"
+		seqID := "01950000-0000-7000-8000-000000000003"
+		accRejID := "01950000-0000-7000-8000-000000000004"
+
+		store := NewMemorySyncStore()
+		// Seed authoritative server baselines.
+		if err := store.ApplyRemoteChanges(ctx, []SyncChange{
+			{RevisionID: 10, TxID: 50, TableName: "items", RecordID: updID, Op: "insert", RecordStatus: "active", Payload: json.RawMessage(`{"qty":10}`)},
+			{RevisionID: 11, TxID: 50, TableName: "items", RecordID: delID, Op: "insert", RecordStatus: "active", Payload: json.RawMessage(`{"qty":20}`)},
+			{RevisionID: 12, TxID: 50, TableName: "items", RecordID: seqID, Op: "insert", RecordStatus: "active", Payload: json.RawMessage(`{"qty":30}`)},
+			{RevisionID: 13, TxID: 50, TableName: "items", RecordID: accRejID, Op: "insert", RecordStatus: "active", Payload: json.RawMessage(`{"qty":40}`)},
+		}); err != nil {
+			t.Fatalf("ApplyRemoteChanges seed: %v", err)
+		}
+
+		// Queue rejected update + rejected delete.
+		_ = store.EnqueueMutation(ctx, SyncMutation{MutationID: "m-upd-rej", Table: "items", RecordID: updID, Op: "update", Payload: json.RawMessage(`{"qty":999}`)})
+		_ = store.EnqueueMutation(ctx, SyncMutation{MutationID: "m-del-rej", Table: "items", RecordID: delID, Op: "delete", Payload: json.RawMessage(`{}`)})
+
+		// Queue two sequential edits on seqID: first will be rejected while second is still pending.
+		_ = store.EnqueueMutation(ctx, SyncMutation{MutationID: "m-seq-1", Table: "items", RecordID: seqID, Op: "update", Payload: json.RawMessage(`{"qty":31}`)})
+		_ = store.EnqueueMutation(ctx, SyncMutation{MutationID: "m-seq-2", Table: "items", RecordID: seqID, Op: "update", Payload: json.RawMessage(`{"qty":32}`)})
+
+		// Queue two sequential edits on accRejID: first accepted, second rejected -> must roll back to first accepted (41)!
+		_ = store.EnqueueMutation(ctx, SyncMutation{MutationID: "m-ar-1", Table: "items", RecordID: accRejID, Op: "update", Payload: json.RawMessage(`{"qty":41}`)})
+		_ = store.EnqueueMutation(ctx, SyncMutation{MutationID: "m-ar-2", Table: "items", RecordID: accRejID, Op: "update", Payload: json.RawMessage(`{"qty":42}`)})
+
+		// Reject update and delete via plain MarkApplied (also verifies wrappers without MutationReverter!).
+		_ = store.MarkApplied(ctx, "m-upd-rej", SyncPushResult{MutationID: "m-upd-rej", Status: "rejected_server_authoritative"})
+		_ = store.MarkApplied(ctx, "m-del-rej", SyncPushResult{MutationID: "m-del-rej", Status: "rejected_server_authoritative"})
+
+		recUpd, ok := store.Record("items", updID)
+		if !ok || string(recUpd.Payload) != `{"qty":10}` || recUpd.RecordStatus != "active" {
+			t.Fatalf("expected rejected update to restore server baseline qty=10, got ok=%v rec=%+v", ok, recUpd)
+		}
+		recDel, ok := store.Record("items", delID)
+		if !ok || recDel.RecordStatus != "active" || string(recDel.Payload) != `{"qty":20}` {
+			t.Fatalf("expected rejected delete to restore active server baseline qty=20, got ok=%v rec=%+v", ok, recDel)
+		}
+
+		// Reject m-seq-1 while m-seq-2 is STILL pending -> m-seq-2 overlay (32) must remain visible!
+		_, _ = store.RevertMutation(ctx, "m-seq-1", SyncPushResult{MutationID: "m-seq-1", Status: "stale_event_rejected"})
+		_ = store.MarkApplied(ctx, "m-seq-1", SyncPushResult{MutationID: "m-seq-1", Status: "stale_event_rejected"})
+		recSeq, ok := store.Record("items", seqID)
+		if !ok || string(recSeq.Payload) != `{"qty":32}` {
+			t.Fatalf("expected later still-pending edit m-seq-2 (qty=32) to stay visible after m-seq-1 rejection, got ok=%v rec=%+v", ok, recSeq)
+		}
+		// Now reject m-seq-2 too -> must restore original server baseline (30)!
+		_, _ = store.RevertMutation(ctx, "m-seq-2", SyncPushResult{MutationID: "m-seq-2", Status: "stale_event_rejected"})
+		_ = store.MarkApplied(ctx, "m-seq-2", SyncPushResult{MutationID: "m-seq-2", Status: "stale_event_rejected"})
+		recSeq, ok = store.Record("items", seqID)
+		if !ok || string(recSeq.Payload) != `{"qty":30}` {
+			t.Fatalf("expected rejecting final pending edit m-seq-2 to restore server baseline qty=30, got ok=%v rec=%+v", ok, recSeq)
+		}
+
+		// Accept m-ar-1 (41), then reject m-ar-2 (42) -> must roll back to accepted m-ar-1 (41), NOT original 40!
+		_ = store.MarkApplied(ctx, "m-ar-1", SyncPushResult{MutationID: "m-ar-1", Status: "applied", RevisionID: 14})
+		recAR, ok := store.Record("items", accRejID)
+		if !ok || string(recAR.Payload) != `{"qty":42}` {
+			t.Fatalf("expected pending m-ar-2 (qty=42) to stay overlaid while queued, got ok=%v rec=%+v", ok, recAR)
+		}
+		_, _ = store.RevertMutation(ctx, "m-ar-2", SyncPushResult{MutationID: "m-ar-2", Status: "rejected_server_authoritative"})
+		_ = store.MarkApplied(ctx, "m-ar-2", SyncPushResult{MutationID: "m-ar-2", Status: "rejected_server_authoritative"})
+		recAR, ok = store.Record("items", accRejID)
+		if !ok || string(recAR.Payload) != `{"qty":41}` || recAR.RevisionID != 14 {
+			t.Fatalf("expected rejecting m-ar-2 to restore accepted m-ar-1 (qty=41, rev=14), got ok=%v rec=%+v", ok, recAR)
+		}
+	})
+
+	t.Run("pull while local edit pending updates baseline without clobbering accepted edit", func(t *testing.T) {
+		t.Parallel()
+		store := NewMemorySyncStore()
+		recID := "01950000-0000-7000-8000-000000000099"
+		_ = store.ApplyRemoteChanges(ctx, []SyncChange{
+			{RevisionID: 1, TxID: 10, TableName: "counts", RecordID: recID, Op: "insert", RecordStatus: "active", Payload: json.RawMessage(`{"count":1}`)},
+		})
+		_ = store.EnqueueMutation(ctx, SyncMutation{MutationID: "m-local-2", Table: "counts", RecordID: recID, Op: "update", Payload: json.RawMessage(`{"count":2}`)})
+		// Peer writes 3 and we pull before pushing.
+		_ = store.ApplyRemoteChanges(ctx, []SyncChange{
+			{RevisionID: 2, TxID: 11, TableName: "counts", RecordID: recID, Op: "update", RecordStatus: "active", Payload: json.RawMessage(`{"count":3}`)},
+		})
+		// Pending local edit 2 stays visible until settled.
+		if rec, ok := store.Record("counts", recID); !ok || string(rec.Payload) != `{"count":2}` {
+			t.Fatalf("expected pending local edit 2 to remain overlaid after pull, got ok=%v rec=%+v", ok, rec)
+		}
+		// Acceptance commits 2 cleanly.
+		_ = store.MarkApplied(ctx, "m-local-2", SyncPushResult{MutationID: "m-local-2", Status: "applied", RevisionID: 3})
+		if rec, ok := store.Record("counts", recID); !ok || string(rec.Payload) != `{"count":2}` || rec.RevisionID != 3 {
+			t.Fatalf("expected accepted edit 2 (rev 3) after push, got ok=%v rec=%+v", ok, rec)
+		}
+	})
+}
+
+func TestWave2Remediation_FailClosedNullGuardRemapAtomicBoundedAndHardening(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("fail-closed acceptance allowlist and rejected_deleted normalization", func(t *testing.T) {
+		t.Parallel()
+		for _, accepted := range []string{"applied", "already_applied", "merged_into_canonical"} {
+			if !IsAcceptedSyncStatus(accepted) || IsRejectedSyncStatus(accepted) {
+				t.Fatalf("expected %q to be accepted", accepted)
+			}
+		}
+		for _, rejected := range []string{
+			"stale_event_rejected",
+			"rejected_deleted",
+			"rejected_server_authoritative",
+			"conflict",
+			"custom_rejected",
+			"forbidden",
+			"denied",
+			"unauthorized",
+			"error",
+			"",
+			"APPLIED",
+			" applied ",
+		} {
+			if IsAcceptedSyncStatus(rejected) || !IsRejectedSyncStatus(rejected) {
+				t.Fatalf("expected %q to fail closed as rejected", rejected)
+			}
+		}
+
+		store := NewMemorySyncStore()
+		_ = store.ApplyRemoteChanges(ctx, []SyncChange{
+			{RevisionID: 5, TxID: 10, TableName: "docs", RecordID: "r1", Op: "insert", RecordStatus: "active", Payload: json.RawMessage(`{"v":1}`)},
+			{RevisionID: 6, TxID: 10, TableName: "docs", RecordID: "r2", Op: "insert", RecordStatus: "active", Payload: json.RawMessage(`{"v":2}`)},
+		})
+		_ = store.EnqueueMutation(ctx, SyncMutation{MutationID: "m-forb", Table: "docs", RecordID: "r1", Op: "update", Payload: json.RawMessage(`{"v":99}`)})
+		_ = store.EnqueueMutation(ctx, SyncMutation{MutationID: "m-delnorm", Table: "docs", RecordID: "r2", Op: "update", Payload: json.RawMessage(`{"v":88}`)})
+
+		evt1, err := store.SettlePushResult(ctx, "m-forb", SyncPushResult{MutationID: "m-forb", Status: "forbidden"})
+		if err != nil || evt1 == nil || evt1.Resolution != "reverted" {
+			t.Fatalf("expected forbidden to fail closed and revert, got evt=%+v err=%v", evt1, err)
+		}
+		if rec, ok := store.Record("docs", "r1"); !ok || string(rec.Payload) != `{"v":1}` {
+			t.Fatalf("expected r1 reverted to baseline, got ok=%v rec=%+v", ok, rec)
+		}
+
+		evt2, err := store.SettlePushResult(ctx, "m-delnorm", SyncPushResult{MutationID: "m-delnorm", Status: " REJECTED_DELETED ", RevisionID: 9})
+		if err != nil || evt2 == nil || evt2.Resolution != "deleted" {
+			t.Fatalf("expected normalized rejected_deleted tombstone, got evt=%+v err=%v", evt2, err)
+		}
+		if rec, ok := store.Record("docs", "r2"); !ok || rec.RecordStatus != "deleted" || rec.RevisionID != 9 {
+			t.Fatalf("expected r2 tombstoned at rev 9, got ok=%v rec=%+v", ok, rec)
+		}
+	})
+
+	t.Run("revertMutationLocked ignores JSON null winning_payload and server_payload", func(t *testing.T) {
+		t.Parallel()
+		store := NewMemorySyncStore()
+		// Case A: winning_payload is JSON "null" -> falls back to server_payload.
+		_ = store.EnqueueMutation(ctx, SyncMutation{MutationID: "m-null-fallback", Table: "t", RecordID: "r1", Op: "insert", Payload: json.RawMessage(`{"v":1}`)})
+		evtA, err := store.SettlePushResult(ctx, "m-null-fallback", SyncPushResult{
+			MutationID:     "m-null-fallback",
+			Status:         "conflict",
+			WinningPayload: json.RawMessage("null"),
+			ServerPayload:  json.RawMessage(`{"v":42}`),
+			RevisionID:     7,
+		})
+		if err != nil || evtA == nil || evtA.Resolution != "server_payload" {
+			t.Fatalf("expected fallback to server_payload, got evt=%+v err=%v", evtA, err)
+		}
+		if rec, ok := store.Record("t", "r1"); !ok || string(rec.Payload) != `{"v":42}` {
+			t.Fatalf("expected server_payload {v:42}, got ok=%v rec=%+v", ok, rec)
+		}
+
+		// Case B: both winning_payload and server_payload are JSON "null" on rejected insert -> deletes record!
+		_ = store.EnqueueMutation(ctx, SyncMutation{MutationID: "m-null-both", Table: "t", RecordID: "r2", Op: "insert", Payload: json.RawMessage(`{"v":1}`)})
+		evtB, err := store.SettlePushResult(ctx, "m-null-both", SyncPushResult{
+			MutationID:     "m-null-both",
+			Status:         "rejected_server_authoritative",
+			WinningPayload: json.RawMessage(" null "),
+			ServerPayload:  json.RawMessage("null"),
+		})
+		if err != nil || evtB == nil || evtB.Resolution != "reverted" || evtB.CurrentRecord != nil {
+			t.Fatalf("expected rejected insert with null payloads to delete record, got evt=%+v err=%v", evtB, err)
+		}
+		if rec, ok := store.Record("t", "r2"); ok {
+			t.Fatalf("expected r2 deleted, got %+v", rec)
+		}
+	})
+
+	t.Run("already_applied canonical remap preserves follow-up queued edits and newer peer baseline", func(t *testing.T) {
+		t.Parallel()
+		store := NewMemorySyncStore()
+		_ = store.EnqueueMutation(ctx, SyncMutation{MutationID: "m-ins", Table: "items", RecordID: "prov-1", Op: "insert", Payload: json.RawMessage(`{"sku":"A"}`)})
+		_ = store.EnqueueMutation(ctx, SyncMutation{MutationID: "m-upd", Table: "items", RecordID: "prov-1", Op: "update", Payload: json.RawMessage(`{"sku":"B"}`)})
+
+		// Lost-ack retry returns already_applied with distinct canonical_id -> follow-up m-upd must remap to canon-1!
+		if _, err := store.SettlePushResult(ctx, "m-ins", SyncPushResult{
+			MutationID:  "m-ins",
+			Status:      "already_applied",
+			CanonicalID: "canon-1",
+			RevisionID:  10,
+		}); err != nil {
+			t.Fatalf("SettlePushResult m-ins: %v", err)
+		}
+		pending, _ := store.PendingMutations(ctx, 10)
+		if len(pending) != 1 || pending[0].RecordID != "canon-1" {
+			t.Fatalf("expected follow-up m-upd remapped to canon-1, got %+v", pending)
+		}
+		if _, oldVisible := store.Record("items", "prov-1"); oldVisible {
+			t.Fatalf("provisional record prov-1 should be removed after canonical remap")
+		}
+		if rec, ok := store.Record("items", "canon-1"); !ok || string(rec.Payload) != `{"sku":"B"}` {
+			t.Fatalf("expected follow-up edit B visible at canon-1, got ok=%v rec=%+v", ok, rec)
+		}
+
+		// Peer pushes rev 20 to canon-1; we pull it while m-upd is still pending; then m-upd retries with already_applied & RevisionID=0 -> must NOT clobber peer!
+		_ = store.ApplyRemoteChanges(ctx, []SyncChange{
+			{RevisionID: 20, TxID: 80, TableName: "items", RecordID: "canon-1", Op: "update", RecordStatus: "active", Payload: json.RawMessage(`{"sku":"PEER-NEW"}`)},
+		})
+		if _, err := store.SettlePushResult(ctx, "m-upd", SyncPushResult{
+			MutationID: "m-upd",
+			Status:     "already_applied",
+			RevisionID: 0,
+		}); err != nil {
+			t.Fatalf("SettlePushResult m-upd: %v", err)
+		}
+		if rec, ok := store.Record("items", "canon-1"); !ok || string(rec.Payload) != `{"sku":"PEER-NEW"}` || rec.RevisionID != 20 {
+			t.Fatalf("expected already_applied with rev=0 to preserve newer pulled peer edit, got ok=%v rec=%+v", ok, rec)
+		}
+	})
+
+	t.Run("bounded FIFO conflicts & applied, conflictOrder pruning, orphaned baseline cleanup, injective keys, and slice isolation", func(t *testing.T) {
+		t.Parallel()
+		store := NewMemorySyncStoreWithOptions(MemorySyncStoreOptions{
+			MaxConflicts:      3,
+			MaxAppliedHistory: 4,
+		})
+
+		// 1. Injective recordKey: ("a:b", "c") vs ("a", "b:c") must never collide.
+		if syncRecordKey("a:b", "c") == syncRecordKey("a", "b:c") {
+			t.Fatalf("syncRecordKey collided across colon boundary")
+		}
+		_ = store.ApplyRemoteChanges(ctx, []SyncChange{
+			{RevisionID: 1, TxID: 1, TableName: "a:b", RecordID: "c", Op: "insert", RecordStatus: "active", Payload: json.RawMessage(`{"src":"ab"}`)},
+			{RevisionID: 1, TxID: 1, TableName: "a", RecordID: "b:c", Op: "insert", RecordStatus: "active", Payload: json.RawMessage(`{"src":"a"}`)},
+		})
+		_ = store.EnqueueMutation(ctx, SyncMutation{MutationID: "m-col-1", Table: "a:b", RecordID: "c", Op: "update", Payload: json.RawMessage(`{"src":"mut1"}`)})
+		_ = store.EnqueueMutation(ctx, SyncMutation{MutationID: "m-col-2", Table: "a", RecordID: "b:c", Op: "update", Payload: json.RawMessage(`{"src":"mut2"}`)})
+		_, _ = store.SettlePushResult(ctx, "m-col-1", SyncPushResult{MutationID: "m-col-1", Status: "conflict"})
+		_, _ = store.SettlePushResult(ctx, "m-col-2", SyncPushResult{MutationID: "m-col-2", Status: "conflict"})
+		if rec, _ := store.Record("a:b", "c"); string(rec.Payload) != `{"src":"ab"}` {
+			t.Fatalf("table a:b record c corrupted: %+v", rec)
+		}
+		if rec, _ := store.Record("a", "b:c"); string(rec.Payload) != `{"src":"a"}` {
+			t.Fatalf("table a record b:c corrupted: %+v", rec)
+		}
+
+		// 2. Bounded FIFO conflicts (cap=3) & applied (cap=4) + DismissConflict prunes conflictOrder.
+		for i := 1; i <= 5; i++ {
+			id := fmt.Sprintf("m-fifo-%d", i)
+			_ = store.EnqueueMutation(ctx, SyncMutation{MutationID: id, Table: "t", RecordID: fmt.Sprintf("r-%d", i), Op: "insert", Payload: json.RawMessage(`{"i":1}`)})
+			_, _ = store.SettlePushResult(ctx, id, SyncPushResult{
+				MutationID:     id,
+				Status:         "rejected_server_authoritative",
+				WinningPayload: json.RawMessage(`{"server":true}`),
+			})
+		}
+		conflicts := store.Conflicts("")
+		if len(conflicts) != 3 {
+			t.Fatalf("expected FIFO conflicts capped at 3, got %d", len(conflicts))
+		}
+		if conflicts[0].Mutation.MutationID != "m-fifo-3" || conflicts[2].Mutation.MutationID != "m-fifo-5" {
+			t.Fatalf("expected FIFO eviction to keep m-fifo-3..5, got %s..%s", conflicts[0].Mutation.MutationID, conflicts[2].Mutation.MutationID)
+		}
+		store.DismissConflict("m-fifo-4")
+		if len(store.conflictOrder) != 2 {
+			t.Fatalf("expected DismissConflict to prune conflictOrder to 2, got %d (%v)", len(store.conflictOrder), store.conflictOrder)
+		}
+		if len(store.applied) != 4 || len(store.appliedOrder) != 4 {
+			t.Fatalf("expected applied history capped at 4, got map=%d order=%d", len(store.applied), len(store.appliedOrder))
+		}
+
+		// 3. Slice isolation on AppliedResult.
+		resCopy, ok := store.AppliedResult("m-fifo-5")
+		if !ok {
+			t.Fatalf("expected m-fifo-5 in AppliedResult")
+		}
+		resCopy.WinningPayload[0] = 'X'
+		resAgain, _ := store.AppliedResult("m-fifo-5")
+		if string(resAgain.WinningPayload) != `{"server":true}` {
+			t.Fatalf("AppliedResult aliased internal slice: got %q", string(resAgain.WinningPayload))
+		}
+
+		// 4. Orphaned baseline cleanup on distinct canonical_id revert.
+		_ = store.EnqueueMutation(ctx, SyncMutation{MutationID: "m-canon-rej", Table: "t", RecordID: "prov-x", Op: "insert", Payload: json.RawMessage(`{"x":1}`)})
+		_, _ = store.SettlePushResult(ctx, "m-canon-rej", SyncPushResult{
+			MutationID:     "m-canon-rej",
+			Status:         "conflict",
+			CanonicalID:    "canon-x",
+			WinningPayload: json.RawMessage(`{"x":9}`),
+		})
+		if len(store.baselines) != 0 {
+			t.Fatalf("expected zero orphaned baselines after distinct canonical_id revert, got %+v", store.baselines)
+		}
+
+		// 5. SQLCipher path rejects trailing newline/whitespace.
+		dek := bytes.Repeat([]byte{0x11}, 32)
+		for _, badPath := range []string{"/tmp/a.db\n", " /tmp/a.db", "/tmp/a.db ", "/tmp/a\x00.db"} {
+			if _, err := SQLCipherCrashSafeRotateSQL(badPath, dek); !errors.Is(err, ErrInvalidSQLCipherPath) {
+				t.Fatalf("expected ErrInvalidSQLCipherPath for %q, got %v", badPath, err)
+			}
+		}
+	})
+
+	t.Run("custom store without MutationReverter or PushResultSettler emits unreverted", func(t *testing.T) {
+		t.Parallel()
+		// Wrap MemorySyncStore in plainLocalSyncStore (which implements ONLY LocalSyncStore).
+		inner := NewMemorySyncStore()
+		plain := &plainLocalSyncStore{inner: inner}
+		var gotEvents []SyncConflictEvent
+
+		mockClient := New("http://127.0.0.1:1", "kb_pub_mock")
+		mockClient.httpClient = &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path == "/v1/sync/push" {
+					body := `{"results":[{"mutation_id":"m-plain-1","status":"forbidden","clock_skew_corrected":false}],"server_now":"2026-12-29T18:00:00Z"}`
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(body)),
+					}, nil
+				}
+				body := `{"changes":[],"cursor":"kbcur.v1.t1.1.0.sig","next_cursor_xid":1,"next_cursor_rev":0,"safe_xmin":1,"has_more":false}`
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(body)),
+				}, nil
+			}),
+		}
+
+		sc, err := NewOfflineSyncClient(mockClient, plain, OfflineSyncOptions{
+			DeviceID: "dev-plain",
+			OnConflict: func(_ context.Context, evt SyncConflictEvent) {
+				gotEvents = append(gotEvents, evt)
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewOfflineSyncClient: %v", err)
+		}
+		if err := sc.EnqueueLocalMutation(ctx, SyncMutation{
+			MutationID: "m-plain-1",
+			Table:      "items",
+			RecordID:   "r-plain-1",
+			Op:         "insert",
+			Payload:    json.RawMessage(`{"x":1}`),
+		}); err != nil {
+			t.Fatalf("EnqueueLocalMutation: %v", err)
+		}
+		rep, err := sc.SyncOnce(ctx)
+		if err != nil {
+			t.Fatalf("SyncOnce: %v", err)
+		}
+		if rep.Rejected != 1 {
+			t.Fatalf("expected rejected=1, got %+v", rep)
+		}
+		if len(gotEvents) != 1 || gotEvents[0].Resolution != "unreverted" {
+			t.Fatalf("expected custom store without MutationReverter to emit resolution=unreverted, got %+v", gotEvents)
+		}
+	})
+
+	t.Run("queued m1 applied rev=11 then m2 already_applied rev=0 commits m2 cleanly without reverting to m1", func(t *testing.T) {
+		t.Parallel()
+		store := NewMemorySyncStore()
+		_ = store.ApplyRemoteChanges(ctx, []SyncChange{
+			{RevisionID: 10, TxID: 50, TableName: "items", RecordID: "r-seq", Op: "insert", RecordStatus: "active", Payload: json.RawMessage(`{"v":"base-10"}`)},
+		})
+		_ = store.EnqueueMutation(ctx, SyncMutation{MutationID: "m1", Table: "items", RecordID: "r-seq", Op: "update", Payload: json.RawMessage(`{"v":"m1-v1"}`)})
+		_ = store.EnqueueMutation(ctx, SyncMutation{MutationID: "m2", Table: "items", RecordID: "r-seq", Op: "update", Payload: json.RawMessage(`{"v":"m2-v2"}`)})
+
+		if _, err := store.SettlePushResult(ctx, "m1", SyncPushResult{MutationID: "m1", Status: "applied", RevisionID: 11}); err != nil {
+			t.Fatalf("SettlePushResult m1: %v", err)
+		}
+		if _, err := store.SettlePushResult(ctx, "m2", SyncPushResult{MutationID: "m2", Status: "already_applied", RevisionID: 0}); err != nil {
+			t.Fatalf("SettlePushResult m2: %v", err)
+		}
+		rec, ok := store.Record("items", "r-seq")
+		if !ok || string(rec.Payload) != `{"v":"m2-v2"}` || rec.RevisionID != 11 {
+			t.Fatalf("expected m2 payload committed cleanly at rev 11, got ok=%v rec=%+v", ok, rec)
+		}
+	})
+
+	t.Run("push loop breaks without spinning when server returns only unknown mutation_ids", func(t *testing.T) {
+		t.Parallel()
+		store := NewMemorySyncStore()
+		var pushCalls atomic.Int32
+		mockClient := New("http://127.0.0.1:1", "kb_pub_mock")
+		mockClient.httpClient = &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path == "/v1/sync/push" {
+					pushCalls.Add(1)
+					body := `{"results":[{"mutation_id":"unknown-server-id","status":"applied","clock_skew_corrected":false}],"server_now":"2026-12-29T18:00:00Z"}`
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(body)),
+					}, nil
+				}
+				body := `{"changes":[],"cursor":"kbcur.v1.t1.1.0.sig","next_cursor_xid":1,"next_cursor_rev":0,"safe_xmin":1,"has_more":false}`
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(body)),
+				}, nil
+			}),
+		}
+		sc, err := NewOfflineSyncClient(mockClient, store, OfflineSyncOptions{DeviceID: "dev-nospin"})
+		if err != nil {
+			t.Fatalf("NewOfflineSyncClient: %v", err)
+		}
+		_ = sc.EnqueueLocalMutation(ctx, SyncMutation{MutationID: "m-real", Table: "items", RecordID: "r-1", Op: "insert", Payload: json.RawMessage(`{"x":1}`)})
+		rep, err := sc.SyncOnce(ctx)
+		if err != nil {
+			t.Fatalf("SyncOnce: %v", err)
+		}
+		if pushCalls.Load() != 1 || rep.Pushed != 0 || store.PendingCount() != 1 {
+			t.Fatalf("expected push loop to break after 1 call with 0 settled, got calls=%d rep=%+v pending=%d", pushCalls.Load(), rep, store.PendingCount())
+		}
+	})
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
 }
