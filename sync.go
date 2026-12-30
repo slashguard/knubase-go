@@ -27,6 +27,12 @@ const (
 
 	// MaxSyncPullLimit is the maximum page size for GET /v1/sync/pull.
 	MaxSyncPullLimit = 500
+
+	// DefaultMaxSyncConflicts is the default FIFO cap on recorded conflict events in MemorySyncStore.
+	DefaultMaxSyncConflicts = 200
+
+	// DefaultMaxAppliedHistory is the default FIFO cap on settled mutation receipts in MemorySyncStore.
+	DefaultMaxAppliedHistory = 1000
 )
 
 var (
@@ -168,15 +174,14 @@ func SQLCipherInitPragmas(dek32Bytes []byte) ([]string, error) {
 // ATTACH DATABASE + sqlcipher_export('rekeyed') + DETACH DATABASE, explicitly avoiding
 // in-place PRAGMA rekey which can corrupt the database on power loss.
 func SQLCipherCrashSafeRotateSQL(newFilePath string, newDEK32Bytes []byte) (string, error) {
-	trimmedPath := strings.TrimSpace(newFilePath)
-	if trimmedPath == "" || hasControlChars(trimmedPath) {
+	if newFilePath == "" || hasControlChars(newFilePath) || strings.TrimSpace(newFilePath) != newFilePath {
 		return "", fmt.Errorf("%w: %q", ErrInvalidSQLCipherPath, newFilePath)
 	}
 	hexKey, err := validateDEK32(newDEK32Bytes)
 	if err != nil {
 		return "", err
 	}
-	escapedPath := strings.ReplaceAll(trimmedPath, "'", "''")
+	escapedPath := strings.ReplaceAll(newFilePath, "'", "''")
 	return strings.Join([]string{
 		fmt.Sprintf(`ATTACH DATABASE '%s' AS rekeyed KEY "x'%s'";`, escapedPath, hexKey),
 		"SELECT sqlcipher_export('rekeyed');",
@@ -210,11 +215,44 @@ type SyncPushRequest struct {
 
 // SyncPushResult is the per-mutation outcome returned by POST /v1/sync/push.
 type SyncPushResult struct {
-	MutationID         string `json:"mutation_id"`
-	Status             string `json:"status"`
-	CanonicalID        string `json:"canonical_id,omitempty"`
-	RevisionID         int64  `json:"revision_id,omitempty"`
-	ClockSkewCorrected bool   `json:"clock_skew_corrected"`
+	MutationID         string          `json:"mutation_id"`
+	Status             string          `json:"status"`
+	CanonicalID        string          `json:"canonical_id,omitempty"`
+	RevisionID         int64           `json:"revision_id,omitempty"`
+	ClockSkewCorrected bool            `json:"clock_skew_corrected"`
+	ConflictID         string          `json:"conflict_id,omitempty"`
+	WinningPayload     json.RawMessage `json:"winning_payload,omitempty"`
+	ServerPayload      json.RawMessage `json:"server_payload,omitempty"`
+	Detail             string          `json:"detail,omitempty"`
+}
+
+// IsAcceptedSyncStatus reports whether a POST /v1/sync/push per-mutation status is in the
+// explicit exact-match acceptance allowlist ("applied", "already_applied", "merged_into_canonical").
+func IsAcceptedSyncStatus(status string) bool {
+	return status == "applied" ||
+		status == "already_applied" ||
+		status == "merged_into_canonical"
+}
+
+// IsRejectedSyncStatus reports whether a POST /v1/sync/push per-mutation status represents
+// a server-side rejection/conflict that must be reconciled locally rather than left active.
+// Fail-closed: any status outside IsAcceptedSyncStatus is treated as rejected.
+func IsRejectedSyncStatus(status string) bool {
+	return !IsAcceptedSyncStatus(status)
+}
+
+func isDeletedRejectionStatus(status string) bool {
+	return strings.ToLower(strings.TrimSpace(status)) == "rejected_deleted"
+}
+
+// SyncConflictEvent captures an actionable record of a rejected offline mutation and
+// the local state transition performed during reconciliation (L37).
+type SyncConflictEvent struct {
+	Mutation       SyncMutation
+	Result         SyncPushResult
+	Resolution     string // "reverted", "server_payload", "deleted", or "unreverted"
+	PreviousRecord *LocalRecord
+	CurrentRecord  *LocalRecord
 }
 
 // SyncPushResponse is the response envelope from POST /v1/sync/push.
@@ -438,6 +476,24 @@ type DeviceSeqStore interface {
 	SaveDeviceSeq(ctx context.Context, seq int64) error
 }
 
+// MutationReverter is an optional interface that a LocalSyncStore may implement to roll
+// back or reconcile optimistic local mutations when POST /v1/sync/push rejects them (L37).
+// When implemented (and PushResultSettler is not), OfflineSyncClient invokes RevertMutation
+// before MarkApplied.
+type MutationReverter interface {
+	RevertMutation(ctx context.Context, mutationID string, res SyncPushResult) (SyncConflictEvent, error)
+}
+
+// PushResultSettler is an optional interface that a LocalSyncStore may implement to
+// atomically settle a single POST /v1/sync/push result (reconciling acceptance, canonical
+// ID remap, or rejection rollback + conflict recording AND removing the outbox entry) under
+// a single lock or transaction (L37).
+// When implemented, OfflineSyncClient prefers SettlePushResult over separate RemapCanonicalID /
+// RevertMutation + MarkApplied calls.
+type PushResultSettler interface {
+	SettlePushResult(ctx context.Context, mutationID string, res SyncPushResult) (*SyncConflictEvent, error)
+}
+
 // OfflineSyncOptions configures OfflineSyncClient.
 type OfflineSyncOptions struct {
 	DeviceID      string
@@ -459,6 +515,9 @@ type OfflineSyncOptions struct {
 	// OnResyncRequired is invoked after draining any remaining local outbox when
 	// GET /v1/sync/pull returns HTTP 410 Gone (resync_required).
 	OnResyncRequired func(ctx context.Context, minValidCursorXID int64) (SyncSnapshot, error)
+	// OnConflict is invoked after a rejected mutation is reconciled locally and removed
+	// from the outbox (L37).
+	OnConflict func(ctx context.Context, event SyncConflictEvent)
 }
 
 // OfflineSyncClient orchestrates offline-first push/pull synchronization against KnuBase.
@@ -466,6 +525,8 @@ type OfflineSyncClient struct {
 	client        *Client
 	store         LocalSyncStore
 	seqStore      DeviceSeqStore
+	reverter      MutationReverter
+	settler       PushResultSettler
 	deviceID      string
 	deviceBootID  string
 	sameBoot      bool
@@ -475,6 +536,7 @@ type OfflineSyncClient struct {
 	nowFn         func() time.Time
 	monoMsFn      func() int64
 	onResync      func(ctx context.Context, minValidCursorXID int64) (SyncSnapshot, error)
+	onConflict    func(ctx context.Context, event SyncConflictEvent)
 
 	startedAt    time.Time
 	deviceSeq    atomic.Int64
@@ -541,10 +603,15 @@ func NewOfflineSyncClient(client *Client, store LocalSyncStore, opts OfflineSync
 		monoMsFn = func() int64 { return time.Since(startedAt).Milliseconds() }
 	}
 
+	reverter, _ := store.(MutationReverter)
+	settler, _ := store.(PushResultSettler)
+
 	sc := &OfflineSyncClient{
 		client:        client,
 		store:         store,
 		seqStore:      seqStore,
+		reverter:      reverter,
+		settler:       settler,
 		deviceID:      deviceID,
 		deviceBootID:  bootID,
 		sameBoot:      sameBoot,
@@ -554,6 +621,7 @@ func NewOfflineSyncClient(client *Client, store LocalSyncStore, opts OfflineSync
 		nowFn:         nowFn,
 		monoMsFn:      monoMsFn,
 		onResync:      opts.OnResyncRequired,
+		onConflict:    opts.OnConflict,
 		startedAt:     startedAt,
 		lastSavedSeq:  initialSeq,
 	}
@@ -679,8 +747,15 @@ func (s *OfflineSyncClient) drainOutbox(ctx context.Context, report *SyncReport)
 			return errors.New("knubaseclient: sync push returned empty results for non-empty batch")
 		}
 
+		settledInBatch := 0
 		for _, res := range pushResp.Results {
+			orig, known := byID[res.MutationID]
+			if !known {
+				continue
+			}
+			settledInBatch++
 			report.Pushed++
+			rejected := IsRejectedSyncStatus(res.Status)
 			switch res.Status {
 			case "applied":
 				report.Applied++
@@ -688,20 +763,50 @@ func (s *OfflineSyncClient) drainOutbox(ctx context.Context, report *SyncReport)
 				report.AlreadyApplied++
 			case "merged_into_canonical":
 				report.Merged++
-				if m, ok := byID[res.MutationID]; ok && res.CanonicalID != "" && m.RecordID != res.CanonicalID {
-					if err := s.store.RemapCanonicalID(ctx, m.Table, m.RecordID, res.CanonicalID); err != nil {
-						return fmt.Errorf("remap canonical id %s -> %s: %w", m.RecordID, res.CanonicalID, err)
-					}
-				}
 			default:
-				if strings.HasPrefix(res.Status, "rejected_") || res.Status == "stale_event_rejected" {
-					report.Rejected++
+				report.Rejected++
+			}
+
+			var conflictEvt *SyncConflictEvent
+			if s.settler != nil {
+				evt, err := s.settler.SettlePushResult(ctx, res.MutationID, res)
+				if err != nil {
+					return fmt.Errorf("settle push result %s: %w", res.MutationID, err)
+				}
+				conflictEvt = evt
+			} else {
+				if !rejected {
+					if res.CanonicalID != "" && orig.RecordID != res.CanonicalID {
+						if err := s.store.RemapCanonicalID(ctx, orig.Table, orig.RecordID, res.CanonicalID); err != nil {
+							return fmt.Errorf("remap canonical id %s -> %s: %w", orig.RecordID, res.CanonicalID, err)
+						}
+					}
+				} else if s.reverter != nil {
+					evt, err := s.reverter.RevertMutation(ctx, res.MutationID, res)
+					if err != nil {
+						return fmt.Errorf("revert rejected mutation %s: %w", res.MutationID, err)
+					}
+					conflictEvt = &evt
+				} else {
+					evt := SyncConflictEvent{
+						Mutation:   cloneSyncMutation(orig),
+						Result:     cloneSyncPushResult(res),
+						Resolution: "unreverted",
+					}
+					conflictEvt = &evt
+				}
+
+				if err := s.store.MarkApplied(ctx, res.MutationID, res); err != nil {
+					return fmt.Errorf("mark mutation %s applied: %w", res.MutationID, err)
 				}
 			}
 
-			if err := s.store.MarkApplied(ctx, res.MutationID, res); err != nil {
-				return fmt.Errorf("mark mutation %s applied: %w", res.MutationID, err)
+			if rejected && conflictEvt != nil && s.onConflict != nil {
+				s.onConflict(ctx, *conflictEvt)
 			}
+		}
+		if settledInBatch == 0 {
+			return nil
 		}
 	}
 }
@@ -800,25 +905,519 @@ type LocalRecord struct {
 	TxID         int64
 }
 
-// MemorySyncStore is a concurrency-safe in-memory reference implementation of LocalSyncStore
-// (and optional DeviceSeqStore) intended for tests and lightweight clients.
-type MemorySyncStore struct {
-	mu        sync.RWMutex
-	cursor    SyncCursor
-	deviceSeq int64
-	outbox    []SyncMutation
-	applied   map[string]SyncPushResult
-	records   map[string]map[string]LocalRecord // table -> recordID -> LocalRecord
-	remaps    map[string]string                 // "table:oldID" -> canonicalID
+// MemorySyncStoreOptions configures FIFO history limits for MemorySyncStore.
+type MemorySyncStoreOptions struct {
+	MaxConflicts      int
+	MaxAppliedHistory int
 }
 
-// NewMemorySyncStore constructs an empty MemorySyncStore.
+type outboxEntryMeta struct {
+	enqueueBaselineRev        int64
+	remoteUpdatedAfterEnqueue bool
+}
+
+// MemorySyncStore is a concurrency-safe in-memory reference implementation of LocalSyncStore
+// (and optional DeviceSeqStore / MutationReverter / PushResultSettler) intended for tests and
+// lightweight clients.
+type MemorySyncStore struct {
+	mu                sync.RWMutex
+	cursor            SyncCursor
+	deviceSeq         int64
+	outbox            []SyncMutation
+	outboxMeta        map[string]outboxEntryMeta
+	applied           map[string]SyncPushResult
+	appliedOrder      []string
+	records           map[string]map[string]LocalRecord // table -> recordID -> LocalRecord
+	baselines         map[string]*LocalRecord           // syncRecordKey(table, recordID) -> pre-outbox server record (nil if absent on server)
+	conflicts         map[string]SyncConflictEvent      // mutationID -> conflict event
+	conflictOrder     []string
+	remaps            map[string]string // syncRecordKey(table, oldID) -> canonicalID
+	maxConflicts      int
+	maxAppliedHistory int
+}
+
+// NewMemorySyncStore constructs an empty MemorySyncStore with default bounded FIFO limits.
 func NewMemorySyncStore() *MemorySyncStore {
-	return &MemorySyncStore{
-		applied: make(map[string]SyncPushResult),
-		records: make(map[string]map[string]LocalRecord),
-		remaps:  make(map[string]string),
+	return NewMemorySyncStoreWithOptions(MemorySyncStoreOptions{})
+}
+
+// NewMemorySyncStoreWithOptions constructs an empty MemorySyncStore with custom FIFO bounds.
+func NewMemorySyncStoreWithOptions(opts MemorySyncStoreOptions) *MemorySyncStore {
+	maxConflicts := opts.MaxConflicts
+	if maxConflicts <= 0 {
+		maxConflicts = DefaultMaxSyncConflicts
 	}
+	maxApplied := opts.MaxAppliedHistory
+	if maxApplied <= 0 {
+		maxApplied = DefaultMaxAppliedHistory
+	}
+	return &MemorySyncStore{
+		outboxMeta:        make(map[string]outboxEntryMeta),
+		applied:           make(map[string]SyncPushResult),
+		records:           make(map[string]map[string]LocalRecord),
+		baselines:         make(map[string]*LocalRecord),
+		conflicts:         make(map[string]SyncConflictEvent),
+		remaps:            make(map[string]string),
+		maxConflicts:      maxConflicts,
+		maxAppliedHistory: maxApplied,
+	}
+}
+
+func syncRecordKey(table, recordID string) string {
+	return strconv.Itoa(len(table)) + ":" + table + ":" + recordID
+}
+
+func cloneLocalRecord(rec LocalRecord) LocalRecord {
+	rec.Payload = append(json.RawMessage(nil), rec.Payload...)
+	return rec
+}
+
+func cloneLocalRecordPtr(rec *LocalRecord) *LocalRecord {
+	if rec == nil {
+		return nil
+	}
+	cp := cloneLocalRecord(*rec)
+	return &cp
+}
+
+func cloneSyncMutation(mut SyncMutation) SyncMutation {
+	mut.Payload = append(json.RawMessage(nil), mut.Payload...)
+	return mut
+}
+
+func cloneSyncPushResult(res SyncPushResult) SyncPushResult {
+	if res.WinningPayload != nil {
+		res.WinningPayload = append(json.RawMessage(nil), res.WinningPayload...)
+	}
+	if res.ServerPayload != nil {
+		res.ServerPayload = append(json.RawMessage(nil), res.ServerPayload...)
+	}
+	return res
+}
+
+func cloneSyncConflictEvent(evt SyncConflictEvent) SyncConflictEvent {
+	evt.Mutation = cloneSyncMutation(evt.Mutation)
+	evt.Result = cloneSyncPushResult(evt.Result)
+	evt.PreviousRecord = cloneLocalRecordPtr(evt.PreviousRecord)
+	evt.CurrentRecord = cloneLocalRecordPtr(evt.CurrentRecord)
+	return evt
+}
+
+func isEmptyJSONPayload(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) == 0 || bytes.Equal(trimmed, []byte("{}"))
+}
+
+func nonNullJSONPayload(raw json.RawMessage) json.RawMessage {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	return trimmed
+}
+
+func (m *MemorySyncStore) setRecordLocked(rec LocalRecord) {
+	tbl := m.records[rec.Table]
+	if tbl == nil {
+		tbl = make(map[string]LocalRecord)
+		m.records[rec.Table] = tbl
+	}
+	tbl[rec.RecordID] = cloneLocalRecord(rec)
+}
+
+func (m *MemorySyncStore) deleteRecordLocked(table, recordID string) {
+	if tbl := m.records[table]; tbl != nil {
+		delete(tbl, recordID)
+	}
+}
+
+func (m *MemorySyncStore) applyMutationOverlayLocked(mut SyncMutation) LocalRecord {
+	var existing LocalRecord
+	var hasExisting bool
+	if tbl := m.records[mut.Table]; tbl != nil {
+		existing, hasExisting = tbl[mut.RecordID]
+	}
+	status := mut.RecordStatus
+	if status == "" {
+		if mut.Op == "delete" {
+			status = "deleted"
+		} else {
+			status = "active"
+		}
+	}
+	nk := mut.NaturalKey
+	if nk == "" && hasExisting {
+		nk = existing.NaturalKey
+	}
+	payload := append(json.RawMessage(nil), mut.Payload...)
+	if mut.Op == "delete" && isEmptyJSONPayload(payload) && hasExisting {
+		payload = append(json.RawMessage(nil), existing.Payload...)
+	}
+	if len(bytes.TrimSpace(payload)) == 0 {
+		payload = json.RawMessage(`{}`)
+	}
+	rec := LocalRecord{
+		Table:        mut.Table,
+		RecordID:     mut.RecordID,
+		NaturalKey:   nk,
+		RecordStatus: status,
+		Payload:      payload,
+		RevisionID:   existing.RevisionID,
+		TxID:         existing.TxID,
+	}
+	m.setRecordLocked(rec)
+	return rec
+}
+
+func (m *MemorySyncStore) pendingForRecordLocked(table, recordID string) []SyncMutation {
+	var out []SyncMutation
+	for _, item := range m.outbox {
+		if item.Table == table && item.RecordID == recordID {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+func (m *MemorySyncStore) hasOtherPendingForRecordLocked(table, recordID, excludeMutationID string) bool {
+	for _, item := range m.outbox {
+		if item.MutationID != excludeMutationID && item.Table == table && item.RecordID == recordID {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *MemorySyncStore) recordAppliedLocked(mutationID string, res SyncPushResult) {
+	if _, existed := m.applied[mutationID]; !existed {
+		m.appliedOrder = append(m.appliedOrder, mutationID)
+	}
+	m.applied[mutationID] = cloneSyncPushResult(res)
+	limit := m.maxAppliedHistory
+	if limit <= 0 {
+		limit = DefaultMaxAppliedHistory
+	}
+	for len(m.appliedOrder) > limit {
+		oldest := m.appliedOrder[0]
+		m.appliedOrder = m.appliedOrder[1:]
+		delete(m.applied, oldest)
+	}
+}
+
+func (m *MemorySyncStore) recordConflictLocked(mutationID string, evt SyncConflictEvent) {
+	if _, existed := m.conflicts[mutationID]; !existed {
+		m.conflictOrder = append(m.conflictOrder, mutationID)
+	}
+	m.conflicts[mutationID] = cloneSyncConflictEvent(evt)
+	limit := m.maxConflicts
+	if limit <= 0 {
+		limit = DefaultMaxSyncConflicts
+	}
+	for len(m.conflictOrder) > limit {
+		oldest := m.conflictOrder[0]
+		m.conflictOrder = m.conflictOrder[1:]
+		delete(m.conflicts, oldest)
+	}
+}
+
+func (m *MemorySyncStore) remapCanonicalIDLocked(table, oldRecordID, canonicalID string) {
+	if oldRecordID == canonicalID || oldRecordID == "" || canonicalID == "" {
+		return
+	}
+	oldKey := syncRecordKey(table, oldRecordID)
+	newKey := syncRecordKey(table, canonicalID)
+	m.remaps[oldKey] = canonicalID
+
+	var existingNew LocalRecord
+	var hasExistingNew bool
+	if tbl := m.records[table]; tbl != nil {
+		existingNew, hasExistingNew = tbl[canonicalID]
+		if rec, ok := tbl[oldRecordID]; ok {
+			if !hasExistingNew {
+				rec.RecordID = canonicalID
+				tbl[canonicalID] = rec
+			}
+			delete(tbl, oldRecordID)
+		}
+	}
+	if base, hasBase := m.baselines[oldKey]; hasBase {
+		if _, hasNewBase := m.baselines[newKey]; !hasNewBase {
+			if base != nil {
+				cp := cloneLocalRecord(*base)
+				cp.RecordID = canonicalID
+				m.baselines[newKey] = &cp
+			} else if hasExistingNew {
+				cp := cloneLocalRecord(existingNew)
+				m.baselines[newKey] = &cp
+			} else {
+				m.baselines[newKey] = nil
+			}
+		}
+		delete(m.baselines, oldKey)
+	}
+	// Also remap any still-pending outbox mutations referencing the old provisional PK.
+	for i := range m.outbox {
+		if m.outbox[i].Table == table && m.outbox[i].RecordID == oldRecordID {
+			m.outbox[i].RecordID = canonicalID
+		}
+	}
+}
+
+func (m *MemorySyncStore) revertMutationLocked(mutationID string, res SyncPushResult) (SyncConflictEvent, bool) {
+	var orig SyncMutation
+	found := false
+	for _, item := range m.outbox {
+		if item.MutationID == mutationID {
+			orig = cloneSyncMutation(item)
+			found = true
+			break
+		}
+	}
+	if !found {
+		if existingEvt, ok := m.conflicts[mutationID]; ok {
+			return cloneSyncConflictEvent(existingEvt), true
+		}
+		return SyncConflictEvent{Result: cloneSyncPushResult(res), Resolution: "reverted"}, false
+	}
+
+	rk := syncRecordKey(orig.Table, orig.RecordID)
+	var prevPtr *LocalRecord
+	if tbl := m.records[orig.Table]; tbl != nil {
+		if rec, ok := tbl[orig.RecordID]; ok {
+			prevPtr = cloneLocalRecordPtr(&rec)
+		}
+	}
+	baseline := m.baselines[rk]
+
+	serverPayload := nonNullJSONPayload(res.WinningPayload)
+	if len(serverPayload) == 0 {
+		serverPayload = nonNullJSONPayload(res.ServerPayload)
+	}
+	deletedRejection := isDeletedRejectionStatus(res.Status)
+
+	var resolution string
+	var currentPtr *LocalRecord
+
+	switch {
+	case len(serverPayload) > 0:
+		targetID := orig.RecordID
+		if res.CanonicalID != "" {
+			targetID = res.CanonicalID
+		}
+		status := "active"
+		if deletedRejection {
+			status = "deleted"
+		} else if baseline != nil && baseline.RecordStatus != "" {
+			status = baseline.RecordStatus
+		}
+		nk := orig.NaturalKey
+		if baseline != nil && baseline.NaturalKey != "" {
+			nk = baseline.NaturalKey
+		}
+		revID := res.RevisionID
+		var txID int64
+		if baseline != nil {
+			if revID == 0 {
+				revID = baseline.RevisionID
+			}
+			txID = baseline.TxID
+		}
+		reconciled := LocalRecord{
+			Table:        orig.Table,
+			RecordID:     targetID,
+			NaturalKey:   nk,
+			RecordStatus: status,
+			Payload:      append(json.RawMessage(nil), serverPayload...),
+			RevisionID:   revID,
+			TxID:         txID,
+		}
+		m.setRecordLocked(reconciled)
+		targetKey := syncRecordKey(orig.Table, targetID)
+		if m.hasOtherPendingForRecordLocked(orig.Table, targetID, orig.MutationID) {
+			m.baselines[targetKey] = cloneLocalRecordPtr(&reconciled)
+		} else {
+			delete(m.baselines, targetKey)
+		}
+		if targetID != orig.RecordID {
+			m.deleteRecordLocked(orig.Table, orig.RecordID)
+		}
+		resolution = "server_payload"
+		currentPtr = cloneLocalRecordPtr(&reconciled)
+
+	case deletedRejection && baseline != nil:
+		reconciled := cloneLocalRecord(*baseline)
+		reconciled.RecordStatus = "deleted"
+		if res.RevisionID > 0 {
+			reconciled.RevisionID = res.RevisionID
+		}
+		m.setRecordLocked(reconciled)
+		if m.hasOtherPendingForRecordLocked(orig.Table, orig.RecordID, orig.MutationID) {
+			m.baselines[rk] = cloneLocalRecordPtr(&reconciled)
+		} else {
+			delete(m.baselines, rk)
+		}
+		resolution = "deleted"
+		currentPtr = cloneLocalRecordPtr(&reconciled)
+
+	case baseline != nil:
+		restored := cloneLocalRecord(*baseline)
+		m.setRecordLocked(restored)
+		resolution = "reverted"
+		currentPtr = cloneLocalRecordPtr(&restored)
+
+	default:
+		// No prior server baseline (e.g., rejected local insert): remove from active local view.
+		m.deleteRecordLocked(orig.Table, orig.RecordID)
+		resolution = "reverted"
+		currentPtr = nil
+	}
+
+	evt := SyncConflictEvent{
+		Mutation:       cloneSyncMutation(orig),
+		Result:         cloneSyncPushResult(res),
+		Resolution:     resolution,
+		PreviousRecord: prevPtr,
+		CurrentRecord:  currentPtr,
+	}
+	m.recordConflictLocked(mutationID, evt)
+	return evt, true
+}
+
+func (m *MemorySyncStore) settlePushResultLocked(mutationID string, res SyncPushResult) (*SyncConflictEvent, bool) {
+	var orig SyncMutation
+	foundOrig := false
+	for _, item := range m.outbox {
+		if item.MutationID == mutationID {
+			orig = cloneSyncMutation(item)
+			foundOrig = true
+			break
+		}
+	}
+	if !foundOrig {
+		return nil, false
+	}
+
+	meta := m.outboxMeta[mutationID]
+	rejected := IsRejectedSyncStatus(res.Status)
+	origRecordID := orig.RecordID
+
+	if !rejected && res.CanonicalID != "" && origRecordID != res.CanonicalID {
+		m.remapCanonicalIDLocked(orig.Table, origRecordID, res.CanonicalID)
+	}
+
+	var conflictEvt *SyncConflictEvent
+	if rejected {
+		if existingEvt, alreadyReverted := m.conflicts[mutationID]; alreadyReverted {
+			cp := cloneSyncConflictEvent(existingEvt)
+			conflictEvt = &cp
+		} else {
+			evt, _ := m.revertMutationLocked(mutationID, res)
+			cp := cloneSyncConflictEvent(evt)
+			conflictEvt = &cp
+		}
+	}
+
+	m.recordAppliedLocked(mutationID, res)
+	filtered := m.outbox[:0]
+	for _, item := range m.outbox {
+		if item.MutationID != mutationID {
+			filtered = append(filtered, item)
+		}
+	}
+	m.outbox = filtered
+	delete(m.outboxMeta, mutationID)
+
+	origKey := syncRecordKey(orig.Table, origRecordID)
+
+	if rejected {
+		remainingOrig := m.pendingForRecordLocked(orig.Table, origRecordID)
+		if len(remainingOrig) == 0 {
+			delete(m.baselines, origKey)
+		} else {
+			for _, pending := range remainingOrig {
+				m.applyMutationOverlayLocked(pending)
+			}
+		}
+		reconciledID := ""
+		if conflictEvt != nil && conflictEvt.CurrentRecord != nil {
+			reconciledID = conflictEvt.CurrentRecord.RecordID
+		} else if res.CanonicalID != "" {
+			reconciledID = res.CanonicalID
+		}
+		if reconciledID != "" && reconciledID != origRecordID {
+			reconciledKey := syncRecordKey(orig.Table, reconciledID)
+			remainingReconciled := m.pendingForRecordLocked(orig.Table, reconciledID)
+			if len(remainingReconciled) == 0 {
+				delete(m.baselines, reconciledKey)
+			} else {
+				for _, pending := range remainingReconciled {
+					m.applyMutationOverlayLocked(pending)
+				}
+			}
+		}
+		return conflictEvt, true
+	}
+
+	// Accepted mutation ("applied", "already_applied", "merged_into_canonical"):
+	// materialize the accepted value atomically with outbox removal and preserve any later queued edits.
+	targetRecordID := origRecordID
+	if res.CanonicalID != "" {
+		targetRecordID = res.CanonicalID
+	}
+	targetKey := syncRecordKey(orig.Table, targetRecordID)
+	remaining := m.pendingForRecordLocked(orig.Table, targetRecordID)
+
+	base, hasBase := m.baselines[targetKey]
+	if !hasBase {
+		if tbl := m.records[orig.Table]; tbl != nil {
+			if existing, ok := tbl[targetRecordID]; ok {
+				base = cloneLocalRecordPtr(&existing)
+			}
+		}
+	}
+	baselineAdvanced := meta.remoteUpdatedAfterEnqueue ||
+		(base != nil && base.RevisionID > 0 && (meta.enqueueBaselineRev == 0 || base.RevisionID > meta.enqueueBaselineRev))
+	keepBaselineForAlreadyApplied := res.Status == "already_applied" && base != nil &&
+		((res.RevisionID > 0 && base.RevisionID > res.RevisionID) ||
+			(res.RevisionID <= 0 && baselineAdvanced))
+
+	var acceptedRec LocalRecord
+	if keepBaselineForAlreadyApplied {
+		acceptedRec = cloneLocalRecord(*base)
+	} else {
+		acceptedMut := orig
+		acceptedMut.RecordID = targetRecordID
+		if base != nil {
+			m.setRecordLocked(*base)
+		} else {
+			m.deleteRecordLocked(orig.Table, targetRecordID)
+		}
+		acceptedRec = m.applyMutationOverlayLocked(acceptedMut)
+		if res.RevisionID > 0 {
+			acceptedRec.RevisionID = res.RevisionID
+		}
+	}
+	m.setRecordLocked(acceptedRec)
+	if targetRecordID != origRecordID {
+		m.deleteRecordLocked(orig.Table, origRecordID)
+		delete(m.baselines, origKey)
+	}
+
+	if len(remaining) == 0 {
+		delete(m.baselines, targetKey)
+	} else {
+		m.baselines[targetKey] = cloneLocalRecordPtr(&acceptedRec)
+		for _, pending := range remaining {
+			if !keepBaselineForAlreadyApplied {
+				m.outboxMeta[pending.MutationID] = outboxEntryMeta{
+					enqueueBaselineRev:        acceptedRec.RevisionID,
+					remoteUpdatedAfterEnqueue: false,
+				}
+			}
+			m.applyMutationOverlayLocked(pending)
+		}
+	}
+	return nil, true
 }
 
 func (m *MemorySyncStore) GetCursor(_ context.Context) (SyncCursor, error) {
@@ -864,31 +1463,31 @@ func (m *MemorySyncStore) EnqueueMutation(_ context.Context, mut SyncMutation) e
 		}
 	}
 
-	cp := mut
-	cp.Payload = append(json.RawMessage(nil), mut.Payload...)
+	cp := cloneSyncMutation(mut)
 	m.outbox = append(m.outbox, cp)
 
-	// Optimistically materialize local write in the local table map.
-	tbl := m.records[mut.Table]
-	if tbl == nil {
-		tbl = make(map[string]LocalRecord)
-		m.records[mut.Table] = tbl
-	}
-	status := mut.RecordStatus
-	if status == "" {
-		if mut.Op == "delete" {
-			status = "deleted"
+	rk := syncRecordKey(cp.Table, cp.RecordID)
+	var baseRev int64
+	if existingBase, hasBaseline := m.baselines[rk]; !hasBaseline {
+		if tbl := m.records[cp.Table]; tbl != nil {
+			if existing, ok := tbl[cp.RecordID]; ok {
+				m.baselines[rk] = cloneLocalRecordPtr(&existing)
+				baseRev = existing.RevisionID
+			} else {
+				m.baselines[rk] = nil
+			}
 		} else {
-			status = "active"
+			m.baselines[rk] = nil
 		}
+	} else if existingBase != nil {
+		baseRev = existingBase.RevisionID
 	}
-	tbl[mut.RecordID] = LocalRecord{
-		Table:        mut.Table,
-		RecordID:     mut.RecordID,
-		NaturalKey:   mut.NaturalKey,
-		RecordStatus: status,
-		Payload:      append(json.RawMessage(nil), mut.Payload...),
+	m.outboxMeta[cp.MutationID] = outboxEntryMeta{
+		enqueueBaselineRev:        baseRev,
+		remoteUpdatedAfterEnqueue: false,
 	}
+
+	m.applyMutationOverlayLocked(cp)
 	return nil
 }
 
@@ -902,49 +1501,42 @@ func (m *MemorySyncStore) PendingMutations(_ context.Context, limit int) ([]Sync
 	}
 	out := make([]SyncMutation, n)
 	for i := 0; i < n; i++ {
-		out[i] = m.outbox[i]
-		out[i].Payload = append(json.RawMessage(nil), m.outbox[i].Payload...)
+		out[i] = cloneSyncMutation(m.outbox[i])
 	}
 	return out, nil
+}
+
+// RevertMutation implements MutationReverter, rolling back a rejected optimistic mutation
+// to the last known server baseline (or deleting it if no server baseline existed) and
+// recording an actionable SyncConflictEvent (L37).
+func (m *MemorySyncStore) RevertMutation(_ context.Context, mutationID string, res SyncPushResult) (SyncConflictEvent, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	evt, _ := m.revertMutationLocked(mutationID, res)
+	return evt, nil
+}
+
+// SettlePushResult implements PushResultSettler, atomically reconciling acceptance,
+// canonical ID remapping, or rejection rollback + conflict recording AND outbox removal
+// under a single mutex acquisition (L37).
+func (m *MemorySyncStore) SettlePushResult(_ context.Context, mutationID string, res SyncPushResult) (*SyncConflictEvent, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	evt, _ := m.settlePushResultLocked(mutationID, res)
+	return evt, nil
 }
 
 func (m *MemorySyncStore) MarkApplied(_ context.Context, mutationID string, res SyncPushResult) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-
-	m.applied[mutationID] = res
-	filtered := m.outbox[:0]
-	for _, item := range m.outbox {
-		if item.MutationID != mutationID {
-			filtered = append(filtered, item)
-		}
-	}
-	m.outbox = filtered
+	m.settlePushResultLocked(mutationID, res)
 	return nil
 }
 
 func (m *MemorySyncStore) RemapCanonicalID(_ context.Context, table, oldRecordID, canonicalID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-
-	if oldRecordID == canonicalID || oldRecordID == "" || canonicalID == "" {
-		return nil
-	}
-	m.remaps[table+":"+oldRecordID] = canonicalID
-
-	if tbl := m.records[table]; tbl != nil {
-		if rec, ok := tbl[oldRecordID]; ok {
-			rec.RecordID = canonicalID
-			tbl[canonicalID] = rec
-			delete(tbl, oldRecordID)
-		}
-	}
-	// Also remap any still-pending outbox mutations referencing the old provisional PK.
-	for i := range m.outbox {
-		if m.outbox[i].Table == table && m.outbox[i].RecordID == oldRecordID {
-			m.outbox[i].RecordID = canonicalID
-		}
-	}
+	m.remapCanonicalIDLocked(table, oldRecordID, canonicalID)
 	return nil
 }
 
@@ -953,12 +1545,7 @@ func (m *MemorySyncStore) ApplyRemoteChanges(_ context.Context, changes []SyncCh
 	defer m.mu.Unlock()
 
 	for _, ch := range changes {
-		tbl := m.records[ch.TableName]
-		if tbl == nil {
-			tbl = make(map[string]LocalRecord)
-			m.records[ch.TableName] = tbl
-		}
-		tbl[ch.RecordID] = LocalRecord{
+		rec := LocalRecord{
 			Table:        ch.TableName,
 			RecordID:     ch.RecordID,
 			NaturalKey:   ch.NaturalKey,
@@ -966,6 +1553,21 @@ func (m *MemorySyncStore) ApplyRemoteChanges(_ context.Context, changes []SyncCh
 			Payload:      append(json.RawMessage(nil), ch.Payload...),
 			RevisionID:   ch.RevisionID,
 			TxID:         ch.TxID,
+		}
+		rk := syncRecordKey(ch.TableName, ch.RecordID)
+		pending := m.pendingForRecordLocked(ch.TableName, ch.RecordID)
+		if len(pending) > 0 {
+			m.baselines[rk] = cloneLocalRecordPtr(&rec)
+			m.setRecordLocked(rec)
+			for _, mut := range pending {
+				meta := m.outboxMeta[mut.MutationID]
+				meta.remoteUpdatedAfterEnqueue = true
+				m.outboxMeta[mut.MutationID] = meta
+				m.applyMutationOverlayLocked(mut)
+			}
+		} else {
+			m.setRecordLocked(rec)
+			delete(m.baselines, rk)
 		}
 	}
 	return nil
@@ -992,36 +1594,65 @@ func (m *MemorySyncStore) SwapShadowSnapshot(_ context.Context, snapshot []SyncC
 			TxID:         ch.TxID,
 		}
 	}
+	m.records = fresh
+	nextBaselines := make(map[string]*LocalRecord)
 	for _, mut := range m.outbox {
-		tbl := fresh[mut.Table]
-		if tbl == nil {
-			tbl = make(map[string]LocalRecord)
-			fresh[mut.Table] = tbl
-		}
-		existing, hasExisting := tbl[mut.RecordID]
-		status := mut.RecordStatus
-		if status == "" {
-			if mut.Op == "delete" {
-				status = "deleted"
+		rk := syncRecordKey(mut.Table, mut.RecordID)
+		if _, captured := nextBaselines[rk]; !captured {
+			if tbl := m.records[mut.Table]; tbl != nil {
+				if existing, ok := tbl[mut.RecordID]; ok {
+					nextBaselines[rk] = cloneLocalRecordPtr(&existing)
+				} else {
+					nextBaselines[rk] = nil
+				}
 			} else {
-				status = "active"
+				nextBaselines[rk] = nil
 			}
 		}
-		nk := mut.NaturalKey
-		if nk == "" && hasExisting {
-			nk = existing.NaturalKey
+		if base := nextBaselines[rk]; base != nil {
+			meta := m.outboxMeta[mut.MutationID]
+			if base.RevisionID > meta.enqueueBaselineRev || meta.enqueueBaselineRev == 0 {
+				meta.remoteUpdatedAfterEnqueue = true
+				m.outboxMeta[mut.MutationID] = meta
+			}
 		}
-		tbl[mut.RecordID] = LocalRecord{
-			Table:        mut.Table,
-			RecordID:     mut.RecordID,
-			NaturalKey:   nk,
-			RecordStatus: status,
-			Payload:      append(json.RawMessage(nil), mut.Payload...),
-		}
+		m.applyMutationOverlayLocked(mut)
 	}
-	m.records = fresh
+	m.baselines = nextBaselines
 	m.cursor = cursor
 	return nil
+}
+
+// Conflicts returns recorded conflict events (optionally filtered by table) in deterministic order.
+func (m *MemorySyncStore) Conflicts(table string) []SyncConflictEvent {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]SyncConflictEvent, 0, len(m.conflictOrder))
+	for _, id := range m.conflictOrder {
+		evt, ok := m.conflicts[id]
+		if !ok {
+			continue
+		}
+		if table != "" && evt.Mutation.Table != table {
+			continue
+		}
+		out = append(out, cloneSyncConflictEvent(evt))
+	}
+	return out
+}
+
+// DismissConflict removes a previously recorded conflict event by mutationID and prunes conflictOrder.
+func (m *MemorySyncStore) DismissConflict(mutationID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.conflicts, mutationID)
+	pruned := m.conflictOrder[:0]
+	for _, id := range m.conflictOrder {
+		if id != mutationID {
+			pruned = append(pruned, id)
+		}
+	}
+	m.conflictOrder = pruned
 }
 
 // Record returns the locally materialized record for (table, recordID), if present.
@@ -1047,10 +1678,13 @@ func (m *MemorySyncStore) PendingCount() int {
 	return len(m.outbox)
 }
 
-// AppliedResult returns the recorded SyncPushResult for mutationID, if applied.
+// AppliedResult returns a defensive copy of the recorded SyncPushResult for mutationID, if applied.
 func (m *MemorySyncStore) AppliedResult(mutationID string) (SyncPushResult, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	res, ok := m.applied[mutationID]
-	return res, ok
+	if !ok {
+		return SyncPushResult{}, false
+	}
+	return cloneSyncPushResult(res), true
 }
