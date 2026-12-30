@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -30,12 +31,14 @@ type PresencePeer struct {
 	State      json.RawMessage `json:"state"`
 	JoinedAt   string          `json:"joined_at"`
 	LastSeenAt string          `json:"last_seen_at"`
+	ExpiresAt  string          `json:"expires_at,omitempty"`
 }
 
 // PresenceTrackRequest is the JSON request body for POST /v1/realtime/{channel}/presence/track.
 type PresenceTrackRequest struct {
-	Key   string `json:"key,omitempty"`
-	State any    `json:"state"`
+	Key        string `json:"key,omitempty"`
+	State      any    `json:"state"`
+	TTLSeconds *int   `json:"ttl_seconds,omitempty"`
 }
 
 // PresenceTrackResponse is the JSON response returned by POST /v1/realtime/{channel}/presence/track.
@@ -73,13 +76,33 @@ type BroadcastRequest struct {
 type BroadcastResponse struct {
 	Channel              string `json:"channel"`
 	Event                string `json:"event"`
+	Seq                  int64  `json:"seq,omitempty"`
 	DeliveredSubscribers int    `json:"delivered_subscribers"`
 	Ephemeral            bool   `json:"ephemeral"`
 }
 
+// BroadcastReplayEvent represents a single buffered broadcast event returned by
+// GET /v1/realtime/{channel}/replay.
+type BroadcastReplayEvent struct {
+	Seq       int64           `json:"seq"`
+	Channel   string          `json:"channel"`
+	Event     string          `json:"event"`
+	Payload   json.RawMessage `json:"payload"`
+	CreatedAt string          `json:"created_at"`
+}
+
+// BroadcastReplayResponse is the JSON response returned by
+// GET /v1/realtime/{channel}/replay?since_seq=N.
+type BroadcastReplayResponse struct {
+	Channel   string                 `json:"channel"`
+	SinceSeq  int64                  `json:"since_seq"`
+	LatestSeq int64                  `json:"latest_seq"`
+	Events    []BroadcastReplayEvent `json:"events"`
+}
+
 func validateRealtimeChannel(channel string) (string, error) {
 	trimmed := strings.TrimSpace(channel)
-	if strings.Contains(trimmed, "..") || !validRealtimeChannelRe.MatchString(trimmed) {
+	if trimmed == "." || strings.Contains(trimmed, "..") || !validRealtimeChannelRe.MatchString(trimmed) {
 		return "", fmt.Errorf("%w: invalid realtime channel %q", ErrInvalidConfig, channel)
 	}
 	return trimmed, nil
@@ -114,8 +137,22 @@ func marshalObjectPayload(label string, v any) (json.RawMessage, error) {
 	return trimmed, nil
 }
 
-// TrackPresence registers or refreshes ephemeral peer presence on POST /v1/realtime/{channel}/presence/track.
+// TrackPresence registers or refreshes ephemeral peer presence on POST /v1/realtime/{channel}/presence/track
+// using the server's default presence TTL.
 func (c *Client) TrackPresence(ctx context.Context, channel, key string, state any) (*PresenceTrackResponse, error) {
+	return c.trackPresence(ctx, channel, key, state, nil)
+}
+
+// TrackPresenceWithTTL registers or refreshes ephemeral peer presence on POST /v1/realtime/{channel}/presence/track
+// with an explicit positive ttl_seconds override (subject to server-enforced bounds).
+func (c *Client) TrackPresenceWithTTL(ctx context.Context, channel, key string, state any, ttlSeconds int) (*PresenceTrackResponse, error) {
+	if ttlSeconds <= 0 {
+		return nil, fmt.Errorf("%w: ttl_seconds must be positive", ErrInvalidConfig)
+	}
+	return c.trackPresence(ctx, channel, key, state, &ttlSeconds)
+}
+
+func (c *Client) trackPresence(ctx context.Context, channel, key string, state any, ttlSeconds *int) (*PresenceTrackResponse, error) {
 	if err := c.validateBase(); err != nil {
 		return nil, err
 	}
@@ -129,11 +166,13 @@ func (c *Client) TrackPresence(ctx context.Context, channel, key string, state a
 	}
 
 	encoded, err := json.Marshal(struct {
-		Key   string          `json:"key,omitempty"`
-		State json.RawMessage `json:"state"`
+		Key        string          `json:"key,omitempty"`
+		State      json.RawMessage `json:"state"`
+		TTLSeconds *int            `json:"ttl_seconds,omitempty"`
 	}{
-		Key:   strings.TrimSpace(key),
-		State: stateRaw,
+		Key:        strings.TrimSpace(key),
+		State:      stateRaw,
+		TTLSeconds: ttlSeconds,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("marshal presence track request: %w", err)
@@ -323,6 +362,63 @@ func (c *Client) Broadcast(ctx context.Context, channel, event string, payload a
 	var out BroadcastResponse
 	if err := json.Unmarshal(body, &out); err != nil {
 		return nil, fmt.Errorf("decode broadcast response: %w", err)
+	}
+	return &out, nil
+}
+
+// ReplayChannel fetches buffered broadcast events strictly after sinceSeq on
+// GET /v1/realtime/{channel}/replay?since_seq=<sinceSeq>[&limit=<limit>].
+// Pass limit == 0 to use the server's default page size.
+func (c *Client) ReplayChannel(ctx context.Context, channel string, sinceSeq int64, limit int) (*BroadcastReplayResponse, error) {
+	if err := c.validateBase(); err != nil {
+		return nil, err
+	}
+	safeChannel, err := validateRealtimeChannel(channel)
+	if err != nil {
+		return nil, err
+	}
+	if sinceSeq < 0 {
+		return nil, fmt.Errorf("%w: since_seq must be non-negative", ErrInvalidConfig)
+	}
+	if limit < 0 {
+		return nil, fmt.Errorf("%w: limit must be non-negative", ErrInvalidConfig)
+	}
+
+	q := url.Values{}
+	q.Set("since_seq", strconv.FormatInt(sinceSeq, 10))
+	if limit > 0 {
+		q.Set("limit", strconv.Itoa(limit))
+	}
+
+	endpoint := fmt.Sprintf("%s/v1/realtime/%s/replay?%s", c.baseURL, url.PathEscape(safeChannel), q.Encode())
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, fmt.Errorf("build realtime replay request: %w", err)
+	}
+	if err := c.applyHeaders(req); err != nil {
+		return nil, err
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, fmt.Errorf("read realtime replay response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, decodeAPIError(resp.StatusCode, body)
+	}
+
+	var out BroadcastReplayResponse
+	if err := json.Unmarshal(body, &out); err != nil {
+		return nil, fmt.Errorf("decode realtime replay response: %w", err)
+	}
+	if out.Events == nil {
+		out.Events = []BroadcastReplayEvent{}
 	}
 	return &out, nil
 }
