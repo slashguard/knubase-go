@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,6 +28,9 @@ const (
 
 	// MaxSyncPullLimit is the maximum page size for GET /v1/sync/pull.
 	MaxSyncPullLimit = 500
+
+	// SyncCursorScopeAll is the canonical cursor scope key for unfiltered multi-table pulls (K14-07).
+	SyncCursorScopeAll = "*"
 
 	// DefaultMaxSyncConflicts is the default FIFO cap on recorded conflict events in MemorySyncStore.
 	DefaultMaxSyncConflicts = 200
@@ -463,6 +467,44 @@ type LocalSyncStore interface {
 	SwapShadowSnapshot(ctx context.Context, snapshot []SyncChange, cursor SyncCursor) error
 }
 
+// NormalizeSyncCursorScope computes a deterministic canonical cursor scope key (K14-07).
+// Empty/unfiltered inputs or "*" return "*"; filtered table names are trimmed, split on commas,
+// deduplicated, sorted ascending, and joined with "," (e.g. "north" or "north,south").
+func NormalizeSyncCursorScope(tables ...string) string {
+	seen := make(map[string]struct{}, len(tables))
+	for _, raw := range tables {
+		for _, part := range strings.Split(raw, ",") {
+			trimmed := strings.TrimSpace(part)
+			if trimmed == "" {
+				continue
+			}
+			if trimmed == SyncCursorScopeAll {
+				return SyncCursorScopeAll
+			}
+			seen[trimmed] = struct{}{}
+		}
+	}
+	if len(seen) == 0 {
+		return SyncCursorScopeAll
+	}
+	ordered := make([]string, 0, len(seen))
+	for name := range seen {
+		ordered = append(ordered, name)
+	}
+	sort.Strings(ordered)
+	return strings.Join(ordered, ",")
+}
+
+// ScopedCursorStore is an optional interface that a LocalSyncStore may implement
+// to persist independent MVCC sync cursors per table filter scope (K14-07).
+// Scope "*" denotes the unfiltered stream; filtered pulls use canonical scope keys
+// from NormalizeSyncCursorScope so a filtered pull never advances another table's
+// or the unfiltered stream's cursor.
+type ScopedCursorStore interface {
+	GetCursorForScope(ctx context.Context, scope string) (SyncCursor, error)
+	SaveCursorForScope(ctx context.Context, scope string, cursor SyncCursor) error
+}
+
 // DeviceSeqStore is an optional interface that a durable LocalSyncStore may implement
 // to persist and restore OfflineSyncClient's monotonic per-device DeviceSeq counter
 // across process restarts.
@@ -522,21 +564,22 @@ type OfflineSyncOptions struct {
 
 // OfflineSyncClient orchestrates offline-first push/pull synchronization against KnuBase.
 type OfflineSyncClient struct {
-	client        *Client
-	store         LocalSyncStore
-	seqStore      DeviceSeqStore
-	reverter      MutationReverter
-	settler       PushResultSettler
-	deviceID      string
-	deviceBootID  string
-	sameBoot      bool
-	table         string
-	pushBatchSize int
-	pullLimit     int
-	nowFn         func() time.Time
-	monoMsFn      func() int64
-	onResync      func(ctx context.Context, minValidCursorXID int64) (SyncSnapshot, error)
-	onConflict    func(ctx context.Context, event SyncConflictEvent)
+	client            *Client
+	store             LocalSyncStore
+	scopedCursorStore ScopedCursorStore
+	seqStore          DeviceSeqStore
+	reverter          MutationReverter
+	settler           PushResultSettler
+	deviceID          string
+	deviceBootID      string
+	sameBoot          bool
+	table             string
+	pushBatchSize     int
+	pullLimit         int
+	nowFn             func() time.Time
+	monoMsFn          func() int64
+	onResync          func(ctx context.Context, minValidCursorXID int64) (SyncSnapshot, error)
+	onConflict        func(ctx context.Context, event SyncConflictEvent)
 
 	startedAt    time.Time
 	deviceSeq    atomic.Int64
@@ -605,25 +648,27 @@ func NewOfflineSyncClient(client *Client, store LocalSyncStore, opts OfflineSync
 
 	reverter, _ := store.(MutationReverter)
 	settler, _ := store.(PushResultSettler)
+	scopedCursorStore, _ := store.(ScopedCursorStore)
 
 	sc := &OfflineSyncClient{
-		client:        client,
-		store:         store,
-		seqStore:      seqStore,
-		reverter:      reverter,
-		settler:       settler,
-		deviceID:      deviceID,
-		deviceBootID:  bootID,
-		sameBoot:      sameBoot,
-		table:         strings.TrimSpace(opts.Table),
-		pushBatchSize: batchSize,
-		pullLimit:     pullLimit,
-		nowFn:         nowFn,
-		monoMsFn:      monoMsFn,
-		onResync:      opts.OnResyncRequired,
-		onConflict:    opts.OnConflict,
-		startedAt:     startedAt,
-		lastSavedSeq:  initialSeq,
+		client:            client,
+		store:             store,
+		scopedCursorStore: scopedCursorStore,
+		seqStore:          seqStore,
+		reverter:          reverter,
+		settler:           settler,
+		deviceID:          deviceID,
+		deviceBootID:      bootID,
+		sameBoot:          sameBoot,
+		table:             strings.TrimSpace(opts.Table),
+		pushBatchSize:     batchSize,
+		pullLimit:         pullLimit,
+		nowFn:             nowFn,
+		monoMsFn:          monoMsFn,
+		onResync:          opts.OnResyncRequired,
+		onConflict:        opts.OnConflict,
+		startedAt:         startedAt,
+		lastSavedSeq:      initialSeq,
 	}
 	sc.deviceSeq.Store(initialSeq)
 	return sc, nil
@@ -825,8 +870,18 @@ func (s *OfflineSyncClient) SyncOnce(ctx context.Context) (*SyncReport, error) {
 		return report, err
 	}
 
-	// Phase 2: Pull remote deltas using the MVCC-safe (cursor_xid, cursor_rev) watermark.
-	cursor, err := s.store.GetCursor(ctx)
+	// Phase 2: Pull remote deltas using the MVCC-safe (cursor_xid, cursor_rev) watermark
+	// scoped strictly to this client's table filter (K14-07).
+	scope := NormalizeSyncCursorScope(s.table)
+	var (
+		cursor SyncCursor
+		err    error
+	)
+	if s.scopedCursorStore != nil {
+		cursor, err = s.scopedCursorStore.GetCursorForScope(ctx, scope)
+	} else {
+		cursor, err = s.store.GetCursor(ctx)
+	}
 	if err != nil {
 		return report, fmt.Errorf("get sync cursor: %w", err)
 	}
@@ -875,12 +930,23 @@ func (s *OfflineSyncClient) SyncOnce(ctx context.Context) (*SyncReport, error) {
 			report.Pulled += len(pullResp.Changes)
 		}
 
+		nextToken := strings.TrimSpace(pullResp.Cursor)
+		if nextToken == "" && cursor.Cursor != "" &&
+			pullResp.NextCursorXID == cursor.CursorXID &&
+			pullResp.NextCursorRev == cursor.CursorRev {
+			nextToken = cursor.Cursor
+		}
 		cursor = SyncCursor{
-			Cursor:    strings.TrimSpace(pullResp.Cursor),
+			Cursor:    nextToken,
 			CursorXID: pullResp.NextCursorXID,
 			CursorRev: pullResp.NextCursorRev,
 		}
-		if err := s.store.SaveCursor(ctx, cursor); err != nil {
+		if s.scopedCursorStore != nil {
+			err = s.scopedCursorStore.SaveCursorForScope(ctx, scope, cursor)
+		} else {
+			err = s.store.SaveCursor(ctx, cursor)
+		}
+		if err != nil {
 			return report, fmt.Errorf("save sync cursor: %w", err)
 		}
 		report.Cursor = cursor
@@ -922,6 +988,7 @@ type outboxEntryMeta struct {
 type MemorySyncStore struct {
 	mu                sync.RWMutex
 	cursor            SyncCursor
+	scopedCursors     map[string]SyncCursor
 	deviceSeq         int64
 	outbox            []SyncMutation
 	outboxMeta        map[string]outboxEntryMeta
@@ -952,6 +1019,7 @@ func NewMemorySyncStoreWithOptions(opts MemorySyncStoreOptions) *MemorySyncStore
 		maxApplied = DefaultMaxAppliedHistory
 	}
 	return &MemorySyncStore{
+		scopedCursors:     make(map[string]SyncCursor),
 		outboxMeta:        make(map[string]outboxEntryMeta),
 		applied:           make(map[string]SyncPushResult),
 		records:           make(map[string]map[string]LocalRecord),
@@ -1429,6 +1497,41 @@ func (m *MemorySyncStore) GetCursor(_ context.Context) (SyncCursor, error) {
 func (m *MemorySyncStore) SaveCursor(_ context.Context, cursor SyncCursor) error {
 	m.mu.Lock()
 	m.cursor = cursor
+	if m.scopedCursors == nil {
+		m.scopedCursors = make(map[string]SyncCursor)
+	}
+	m.scopedCursors[SyncCursorScopeAll] = cursor
+	m.mu.Unlock()
+	return nil
+}
+
+// GetCursorForScope implements ScopedCursorStore (K14-07).
+func (m *MemorySyncStore) GetCursorForScope(_ context.Context, scope string) (SyncCursor, error) {
+	key := NormalizeSyncCursorScope(scope)
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if key == SyncCursorScopeAll {
+		return m.cursor, nil
+	}
+	if scoped, ok := m.scopedCursors[key]; ok {
+		return scoped, nil
+	}
+	return m.cursor, nil
+}
+
+// SaveCursorForScope implements ScopedCursorStore (K14-07).
+func (m *MemorySyncStore) SaveCursorForScope(_ context.Context, scope string, cursor SyncCursor) error {
+	key := NormalizeSyncCursorScope(scope)
+	m.mu.Lock()
+	if m.scopedCursors == nil {
+		m.scopedCursors = make(map[string]SyncCursor)
+	}
+	if key == SyncCursorScopeAll {
+		m.cursor = cursor
+		m.scopedCursors[SyncCursorScopeAll] = cursor
+	} else {
+		m.scopedCursors[key] = cursor
+	}
 	m.mu.Unlock()
 	return nil
 }
@@ -1620,6 +1723,9 @@ func (m *MemorySyncStore) SwapShadowSnapshot(_ context.Context, snapshot []SyncC
 	}
 	m.baselines = nextBaselines
 	m.cursor = cursor
+	m.scopedCursors = map[string]SyncCursor{
+		SyncCursorScopeAll: cursor,
+	}
 	return nil
 }
 

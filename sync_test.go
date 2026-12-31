@@ -479,9 +479,13 @@ func TestOfflineSyncClient_PullCursorAdvancementAndPagination(t *testing.T) {
 	if report.Pulled != 2 || report.Cursor.CursorXID != 502 || report.Cursor.CursorRev != 11 || report.SafeXMin != 505 {
 		t.Fatalf("unexpected pull report: %+v", report)
 	}
-	savedCursor, _ := store.GetCursor(context.Background())
-	if savedCursor != (SyncCursor{CursorXID: 502, CursorRev: 11}) {
-		t.Fatalf("unexpected saved cursor: %+v", savedCursor)
+	savedScopedCursor, _ := store.GetCursorForScope(context.Background(), "tools")
+	if savedScopedCursor != (SyncCursor{CursorXID: 502, CursorRev: 11}) {
+		t.Fatalf("unexpected saved scoped cursor for tools: %+v", savedScopedCursor)
+	}
+	unfilteredCursor, _ := store.GetCursor(context.Background())
+	if unfilteredCursor != (SyncCursor{}) {
+		t.Fatalf("K14-07 REGRESSION: filtered pull for tools advanced unfiltered cursor to %+v", unfilteredCursor)
 	}
 	if _, ok := store.Record("tools", "01951111-1111-7111-8111-111111111111"); !ok {
 		t.Fatalf("expected first pulled record in local store")
