@@ -495,6 +495,16 @@ func NormalizeSyncCursorScope(tables ...string) string {
 	return strings.Join(ordered, ",")
 }
 
+// ParseSyncScopeTables parses a normalized sync cursor scope into its sorted, deduplicated
+// table names. Returns nil for unfiltered ("*") scopes.
+func ParseSyncScopeTables(tables ...string) []string {
+	scope := NormalizeSyncCursorScope(tables...)
+	if scope == SyncCursorScopeAll {
+		return nil
+	}
+	return strings.Split(scope, ",")
+}
+
 // ScopedCursorStore is an optional interface that a LocalSyncStore may implement
 // to persist independent MVCC sync cursors per table filter scope (K14-07).
 // Scope "*" denotes the unfiltered stream; filtered pulls use canonical scope keys
@@ -503,6 +513,15 @@ func NormalizeSyncCursorScope(tables ...string) string {
 type ScopedCursorStore interface {
 	GetCursorForScope(ctx context.Context, scope string) (SyncCursor, error)
 	SaveCursorForScope(ctx context.Context, scope string, cursor SyncCursor) error
+}
+
+// ScopedShadowSnapshotStore is an optional interface that a LocalSyncStore may implement
+// to atomically replace ONLY local rows/baselines/cursors belonging to a filtered snapshot
+// scope (SG-591). When scope normalizes to "*" (unfiltered), it performs a full reset
+// identical to SwapShadowSnapshot. When scope is filtered (e.g. "north" or "north,south"),
+// unrelated tables, sibling cursors, and the unfiltered "*" cursor are preserved untouched.
+type ScopedShadowSnapshotStore interface {
+	SwapShadowSnapshotForScope(ctx context.Context, scope string, snapshot []SyncChange, cursor SyncCursor) error
 }
 
 // DeviceSeqStore is an optional interface that a durable LocalSyncStore may implement
@@ -564,22 +583,23 @@ type OfflineSyncOptions struct {
 
 // OfflineSyncClient orchestrates offline-first push/pull synchronization against KnuBase.
 type OfflineSyncClient struct {
-	client            *Client
-	store             LocalSyncStore
-	scopedCursorStore ScopedCursorStore
-	seqStore          DeviceSeqStore
-	reverter          MutationReverter
-	settler           PushResultSettler
-	deviceID          string
-	deviceBootID      string
-	sameBoot          bool
-	table             string
-	pushBatchSize     int
-	pullLimit         int
-	nowFn             func() time.Time
-	monoMsFn          func() int64
-	onResync          func(ctx context.Context, minValidCursorXID int64) (SyncSnapshot, error)
-	onConflict        func(ctx context.Context, event SyncConflictEvent)
+	client              *Client
+	store               LocalSyncStore
+	scopedCursorStore   ScopedCursorStore
+	scopedSnapshotStore ScopedShadowSnapshotStore
+	seqStore            DeviceSeqStore
+	reverter            MutationReverter
+	settler             PushResultSettler
+	deviceID            string
+	deviceBootID        string
+	sameBoot            bool
+	table               string
+	pushBatchSize       int
+	pullLimit           int
+	nowFn               func() time.Time
+	monoMsFn            func() int64
+	onResync            func(ctx context.Context, minValidCursorXID int64) (SyncSnapshot, error)
+	onConflict          func(ctx context.Context, event SyncConflictEvent)
 
 	startedAt    time.Time
 	deviceSeq    atomic.Int64
@@ -649,26 +669,28 @@ func NewOfflineSyncClient(client *Client, store LocalSyncStore, opts OfflineSync
 	reverter, _ := store.(MutationReverter)
 	settler, _ := store.(PushResultSettler)
 	scopedCursorStore, _ := store.(ScopedCursorStore)
+	scopedSnapshotStore, _ := store.(ScopedShadowSnapshotStore)
 
 	sc := &OfflineSyncClient{
-		client:            client,
-		store:             store,
-		scopedCursorStore: scopedCursorStore,
-		seqStore:          seqStore,
-		reverter:          reverter,
-		settler:           settler,
-		deviceID:          deviceID,
-		deviceBootID:      bootID,
-		sameBoot:          sameBoot,
-		table:             strings.TrimSpace(opts.Table),
-		pushBatchSize:     batchSize,
-		pullLimit:         pullLimit,
-		nowFn:             nowFn,
-		monoMsFn:          monoMsFn,
-		onResync:          opts.OnResyncRequired,
-		onConflict:        opts.OnConflict,
-		startedAt:         startedAt,
-		lastSavedSeq:      initialSeq,
+		client:              client,
+		store:               store,
+		scopedCursorStore:   scopedCursorStore,
+		scopedSnapshotStore: scopedSnapshotStore,
+		seqStore:            seqStore,
+		reverter:            reverter,
+		settler:             settler,
+		deviceID:            deviceID,
+		deviceBootID:        bootID,
+		sameBoot:            sameBoot,
+		table:               strings.TrimSpace(opts.Table),
+		pushBatchSize:       batchSize,
+		pullLimit:           pullLimit,
+		nowFn:               nowFn,
+		monoMsFn:            monoMsFn,
+		onResync:            opts.OnResyncRequired,
+		onConflict:          opts.OnConflict,
+		startedAt:           startedAt,
+		lastSavedSeq:        initialSeq,
 	}
 	sc.deviceSeq.Store(initialSeq)
 	return sc, nil
@@ -913,7 +935,13 @@ func (s *OfflineSyncClient) SyncOnce(ctx context.Context) (*SyncReport, error) {
 				if resyncCbErr != nil {
 					return report, fmt.Errorf("shadow snapshot callback: %w", resyncCbErr)
 				}
-				if swapErr := s.store.SwapShadowSnapshot(ctx, snap.Changes, snap.Cursor); swapErr != nil {
+				var swapErr error
+				if s.scopedSnapshotStore != nil {
+					swapErr = s.scopedSnapshotStore.SwapShadowSnapshotForScope(ctx, scope, snap.Changes, snap.Cursor)
+				} else {
+					swapErr = s.store.SwapShadowSnapshot(ctx, snap.Changes, snap.Cursor)
+				}
+				if swapErr != nil {
 					return report, fmt.Errorf("swap shadow snapshot: %w", swapErr)
 				}
 				report.Resynced = true
@@ -1033,6 +1061,26 @@ func NewMemorySyncStoreWithOptions(opts MemorySyncStoreOptions) *MemorySyncStore
 
 func syncRecordKey(table, recordID string) string {
 	return strconv.Itoa(len(table)) + ":" + table + ":" + recordID
+}
+
+func parseSyncRecordKeyTable(rk string) (string, bool) {
+	colon := strings.IndexByte(rk, ':')
+	if colon <= 0 {
+		return "", false
+	}
+	n, err := strconv.Atoi(rk[:colon])
+	if err != nil || n < 0 {
+		return "", false
+	}
+	start := colon + 1
+	if n > len(rk)-start-1 {
+		return "", false
+	}
+	end := start + n
+	if rk[end] != ':' {
+		return "", false
+	}
+	return rk[start:end], true
 }
 
 func cloneLocalRecord(rec LocalRecord) LocalRecord {
@@ -1676,16 +1724,91 @@ func (m *MemorySyncStore) ApplyRemoteChanges(_ context.Context, changes []SyncCh
 	return nil
 }
 
-func (m *MemorySyncStore) SwapShadowSnapshot(_ context.Context, snapshot []SyncChange, cursor SyncCursor) error {
+func (m *MemorySyncStore) SwapShadowSnapshot(ctx context.Context, snapshot []SyncChange, cursor SyncCursor) error {
+	return m.SwapShadowSnapshotForScope(ctx, SyncCursorScopeAll, snapshot, cursor)
+}
+
+// SwapShadowSnapshotForScope implements ScopedShadowSnapshotStore (SG-591).
+func (m *MemorySyncStore) SwapShadowSnapshotForScope(_ context.Context, scope string, snapshot []SyncChange, cursor SyncCursor) error {
+	scopeKey := NormalizeSyncCursorScope(scope)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	fresh := make(map[string]map[string]LocalRecord)
+	if scopeKey == SyncCursorScopeAll {
+		fresh := make(map[string]map[string]LocalRecord)
+		for _, ch := range snapshot {
+			if ch.TableName == "" || ch.RecordID == "" {
+				continue
+			}
+			tbl := fresh[ch.TableName]
+			if tbl == nil {
+				tbl = make(map[string]LocalRecord)
+				fresh[ch.TableName] = tbl
+			}
+			tbl[ch.RecordID] = LocalRecord{
+				Table:        ch.TableName,
+				RecordID:     ch.RecordID,
+				NaturalKey:   ch.NaturalKey,
+				RecordStatus: ch.RecordStatus,
+				Payload:      append(json.RawMessage(nil), ch.Payload...),
+				RevisionID:   ch.RevisionID,
+				TxID:         ch.TxID,
+			}
+		}
+		m.records = fresh
+		nextBaselines := make(map[string]*LocalRecord)
+		for _, mut := range m.outbox {
+			rk := syncRecordKey(mut.Table, mut.RecordID)
+			if _, captured := nextBaselines[rk]; !captured {
+				if tbl := m.records[mut.Table]; tbl != nil {
+					if existing, ok := tbl[mut.RecordID]; ok {
+						nextBaselines[rk] = cloneLocalRecordPtr(&existing)
+					} else {
+						nextBaselines[rk] = nil
+					}
+				} else {
+					nextBaselines[rk] = nil
+				}
+			}
+			if base := nextBaselines[rk]; base != nil {
+				meta := m.outboxMeta[mut.MutationID]
+				if base.RevisionID > meta.enqueueBaselineRev || meta.enqueueBaselineRev == 0 {
+					meta.remoteUpdatedAfterEnqueue = true
+					m.outboxMeta[mut.MutationID] = meta
+				}
+			}
+			m.applyMutationOverlayLocked(mut)
+		}
+		m.baselines = nextBaselines
+		m.cursor = cursor
+		m.scopedCursors = map[string]SyncCursor{
+			SyncCursorScopeAll: cursor,
+		}
+		return nil
+	}
+
+	// SG-591: Filtered scope swap — replace ONLY target tables' rows & baselines and update
+	// ONLY matching scoped cursor(s), keeping unrelated tables, "*", and sibling cursors intact.
+	targetList := ParseSyncScopeTables(scopeKey)
+	targetTables := make(map[string]struct{}, len(targetList))
+	for _, tableName := range targetList {
+		targetTables[tableName] = struct{}{}
+		delete(m.records, tableName)
+	}
+	if m.records == nil {
+		m.records = make(map[string]map[string]LocalRecord)
+	}
 	for _, ch := range snapshot {
-		tbl := fresh[ch.TableName]
+		if ch.TableName == "" || ch.RecordID == "" {
+			continue
+		}
+		if _, ok := targetTables[ch.TableName]; !ok {
+			continue
+		}
+		tbl := m.records[ch.TableName]
 		if tbl == nil {
 			tbl = make(map[string]LocalRecord)
-			fresh[ch.TableName] = tbl
+			m.records[ch.TableName] = tbl
 		}
 		tbl[ch.RecordID] = LocalRecord{
 			Table:        ch.TableName,
@@ -1697,22 +1820,34 @@ func (m *MemorySyncStore) SwapShadowSnapshot(_ context.Context, snapshot []SyncC
 			TxID:         ch.TxID,
 		}
 	}
-	m.records = fresh
-	nextBaselines := make(map[string]*LocalRecord)
+	for rk, base := range m.baselines {
+		var baseTable string
+		if base != nil {
+			baseTable = base.Table
+		} else if parsed, ok := parseSyncRecordKeyTable(rk); ok {
+			baseTable = parsed
+		}
+		if _, ok := targetTables[baseTable]; ok {
+			delete(m.baselines, rk)
+		}
+	}
 	for _, mut := range m.outbox {
+		if _, ok := targetTables[mut.Table]; !ok {
+			continue
+		}
 		rk := syncRecordKey(mut.Table, mut.RecordID)
-		if _, captured := nextBaselines[rk]; !captured {
+		if _, captured := m.baselines[rk]; !captured {
 			if tbl := m.records[mut.Table]; tbl != nil {
 				if existing, ok := tbl[mut.RecordID]; ok {
-					nextBaselines[rk] = cloneLocalRecordPtr(&existing)
+					m.baselines[rk] = cloneLocalRecordPtr(&existing)
 				} else {
-					nextBaselines[rk] = nil
+					m.baselines[rk] = nil
 				}
 			} else {
-				nextBaselines[rk] = nil
+				m.baselines[rk] = nil
 			}
 		}
-		if base := nextBaselines[rk]; base != nil {
+		if base := m.baselines[rk]; base != nil {
 			meta := m.outboxMeta[mut.MutationID]
 			if base.RevisionID > meta.enqueueBaselineRev || meta.enqueueBaselineRev == 0 {
 				meta.remoteUpdatedAfterEnqueue = true
@@ -1721,10 +1856,12 @@ func (m *MemorySyncStore) SwapShadowSnapshot(_ context.Context, snapshot []SyncC
 		}
 		m.applyMutationOverlayLocked(mut)
 	}
-	m.baselines = nextBaselines
-	m.cursor = cursor
-	m.scopedCursors = map[string]SyncCursor{
-		SyncCursorScopeAll: cursor,
+	if m.scopedCursors == nil {
+		m.scopedCursors = make(map[string]SyncCursor)
+	}
+	m.scopedCursors[scopeKey] = cursor
+	for _, tableName := range targetList {
+		m.scopedCursors[tableName] = cursor
 	}
 	return nil
 }
@@ -1775,6 +1912,30 @@ func (m *MemorySyncStore) Record(table, recordID string) (LocalRecord, bool) {
 	}
 	rec.Payload = append(json.RawMessage(nil), rec.Payload...)
 	return rec, true
+}
+
+// ListRecords returns defensive copies of all locally materialized records,
+// optionally filtered to a single table when table is non-empty.
+func (m *MemorySyncStore) ListRecords(table string) []LocalRecord {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var out []LocalRecord
+	if table != "" {
+		tbl := m.records[table]
+		out = make([]LocalRecord, 0, len(tbl))
+		for _, rec := range tbl {
+			rec.Payload = append(json.RawMessage(nil), rec.Payload...)
+			out = append(out, rec)
+		}
+		return out
+	}
+	for _, tbl := range m.records {
+		for _, rec := range tbl {
+			rec.Payload = append(json.RawMessage(nil), rec.Payload...)
+			out = append(out, rec)
+		}
+	}
+	return out
 }
 
 // PendingCount returns the number of mutations currently waiting in the local outbox.

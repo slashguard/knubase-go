@@ -5,7 +5,7 @@ The official public KnuBase Go SDK is distributed from the standalone public rep
 ## Install
 
 ```bash
-go get github.com/slashguard/knubase-go@v0.3.15
+go get github.com/slashguard/knubase-go@v0.3.16
 ```
 
 ### Public Packages
@@ -52,6 +52,6 @@ GRANT SELECT ON TABLE public.<table_name> TO knubase_user_sql;
 Prebuilt static `knubase` binaries (`darwin/arm64`, `darwin/amd64`, `linux/amd64`, `linux/arm64`) with SHA-256 verification are published on [github.com/slashguard/knubase-go/releases](https://github.com/slashguard/knubase-go/releases):
 
 ```bash
-curl -fsSL https://github.com/slashguard/knubase-go/releases/download/v0.3.15/install.sh | \
-  KNUBASE_VERSION=v0.3.15 KNUBASE_INSTALL_DIR="$HOME/.local/bin" sh
+curl -fsSL https://github.com/slashguard/knubase-go/releases/download/v0.3.16/install.sh | \
+  KNUBASE_VERSION=v0.3.16 KNUBASE_INSTALL_DIR="$HOME/.local/bin" sh
 ```
