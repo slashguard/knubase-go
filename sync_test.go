@@ -1197,6 +1197,8 @@ func TestWave2Remediation_FailClosedNullGuardRemapAtomicBoundedAndHardening(t *t
 			"stale_event_rejected",
 			"rejected_deleted",
 			"rejected_server_authoritative",
+			"rejected_constraint",
+			"rejected_unique_conflict",
 			"conflict",
 			"custom_rejected",
 			"forbidden",
@@ -1475,7 +1477,7 @@ func TestWave2Remediation_FailClosedNullGuardRemapAtomicBoundedAndHardening(t *t
 		}
 	})
 
-	t.Run("push loop breaks without spinning when server returns only unknown mutation_ids", func(t *testing.T) {
+	t.Run("push loop returns error without spinning when server returns only unknown mutation_ids", func(t *testing.T) {
 		t.Parallel()
 		store := NewMemorySyncStore()
 		var pushCalls atomic.Int32
@@ -1505,13 +1507,197 @@ func TestWave2Remediation_FailClosedNullGuardRemapAtomicBoundedAndHardening(t *t
 		}
 		_ = sc.EnqueueLocalMutation(ctx, SyncMutation{MutationID: "m-real", Table: "items", RecordID: "r-1", Op: "insert", Payload: json.RawMessage(`{"x":1}`)})
 		rep, err := sc.SyncOnce(ctx)
+		if err == nil || !strings.Contains(err.Error(), "did not match any pending mutation") {
+			t.Fatalf("expected error when push results match zero pending mutations, got err=%v rep=%+v", err, rep)
+		}
+		if pushCalls.Load() != 1 || rep.Pushed != 0 || store.PendingCount() != 1 {
+			t.Fatalf("expected push loop to fail after 1 call with 0 settled, got calls=%d rep=%+v pending=%d", pushCalls.Load(), rep, store.PendingCount())
+		}
+	})
+
+	t.Run("duplicate mutation_id in push response is settled once and onConflict fires once", func(t *testing.T) {
+		t.Parallel()
+		store := NewMemorySyncStore()
+		var conflicts []SyncConflictEvent
+		mockClient := New("http://127.0.0.1:1", "kb_pub_mock")
+		mockClient.httpClient = &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path == "/v1/sync/push" {
+					body := `{"results":[{"mutation_id":"m-dup","status":"rejected_constraint","conflict_id":"c-dup","error_code":"not_null_violation","clock_skew_corrected":false},{"mutation_id":"m-dup","status":"rejected_constraint","conflict_id":"c-dup","error_code":"not_null_violation","clock_skew_corrected":false},{"mutation_id":"unknown-foreign","status":"applied","clock_skew_corrected":false}],"server_now":"2026-12-31T00:10:00Z"}`
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(body)),
+					}, nil
+				}
+				body := `{"changes":[],"cursor":"kbcur.v1.t1.1.0.sig","next_cursor_xid":1,"next_cursor_rev":0,"safe_xmin":1,"has_more":false}`
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(body)),
+				}, nil
+			}),
+		}
+		sc, err := NewOfflineSyncClient(mockClient, store, OfflineSyncOptions{
+			DeviceID: "dev-dup",
+			OnConflict: func(_ context.Context, evt SyncConflictEvent) {
+				conflicts = append(conflicts, evt)
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewOfflineSyncClient: %v", err)
+		}
+		_ = sc.EnqueueLocalMutation(ctx, SyncMutation{MutationID: "m-dup", Table: "tasks", RecordID: "r-dup", Op: "insert", Payload: json.RawMessage(`{"title":null}`)})
+		rep, err := sc.SyncOnce(ctx)
 		if err != nil {
 			t.Fatalf("SyncOnce: %v", err)
 		}
-		if pushCalls.Load() != 1 || rep.Pushed != 0 || store.PendingCount() != 1 {
-			t.Fatalf("expected push loop to break after 1 call with 0 settled, got calls=%d rep=%+v pending=%d", pushCalls.Load(), rep, store.PendingCount())
+		if rep.Pushed != 1 || rep.Rejected != 1 || len(conflicts) != 1 || store.PendingCount() != 0 {
+			t.Fatalf("expected duplicate mutation_id settled once, got rep=%+v conflicts=%d pending=%d", rep, len(conflicts), store.PendingCount())
+		}
+		if _, found := store.AppliedResult("unknown-foreign"); found {
+			t.Fatalf("expected unknown-foreign mutation_id not recorded in applied store")
 		}
 	})
+}
+
+func TestSG602_RejectedConstraintMixedBatchNoOutboxWedge(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	if IsAcceptedSyncStatus("rejected_constraint") || !IsRejectedSyncStatus("rejected_constraint") {
+		t.Fatalf("expected rejected_constraint to be classified as terminal rejected")
+	}
+	if IsAcceptedSyncStatus("rejected_unique_conflict") || !IsRejectedSyncStatus("rejected_unique_conflict") {
+		t.Fatalf("expected rejected_unique_conflict to be classified as terminal rejected")
+	}
+
+	store := NewMemorySyncStore()
+	if err := store.ApplyRemoteChanges(ctx, []SyncChange{
+		{
+			RevisionID:   10,
+			TxID:         100,
+			TableName:    "tasks",
+			RecordID:     "rec-existing-bad",
+			Op:           "insert",
+			RecordStatus: "active",
+			Payload:      json.RawMessage(`{"title":"Original Valid Title"}`),
+		},
+	}); err != nil {
+		t.Fatalf("ApplyRemoteChanges seed: %v", err)
+	}
+
+	var conflicts []SyncConflictEvent
+	var pullCalls atomic.Int32
+	mockClient := New("http://127.0.0.1:1", "kb_pub_mock")
+	mockClient.httpClient = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/v1/sync/push" {
+				var req SyncPushRequest
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Fatalf("decode push req: %v", err)
+				}
+				results := make([]SyncPushResult, 0, len(req.Mutations))
+				for _, m := range req.Mutations {
+					if m.MutationID == "mut-bad-not-null" {
+						results = append(results, SyncPushResult{
+							MutationID:         m.MutationID,
+							Status:             "rejected_constraint",
+							ConflictID:         "conf-sg602-go",
+							ErrorCode:          "not_null_violation",
+							Detail:             `required column "title" cannot be null`,
+							ClockSkewCorrected: false,
+						})
+					} else {
+						results = append(results, SyncPushResult{
+							MutationID:         m.MutationID,
+							Status:             "applied",
+							CanonicalID:        m.RecordID,
+							RevisionID:         11,
+							ClockSkewCorrected: false,
+						})
+					}
+				}
+				b, _ := json.Marshal(SyncPushResponse{
+					Results:   results,
+					ServerNow: "2026-12-31T00:10:00Z",
+				})
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(string(b))),
+				}, nil
+			}
+			n := pullCalls.Add(1)
+			body := `{"changes":[],"cursor":"kbcur.v1.t1.120.12.sig","next_cursor_xid":120,"next_cursor_rev":12,"safe_xmin":120,"has_more":false}`
+			if n == 1 {
+				body = `{"changes":[{"revision_id":12,"tx_id":120,"table_name":"tasks","record_id":"rec-peer-go","op":"insert","record_status":"active","observed_at":"2026-12-31T00:10:01Z","payload":{"title":"Peer Synced Row"}}],"cursor":"kbcur.v1.t1.120.12.sig","next_cursor_xid":120,"next_cursor_rev":12,"safe_xmin":120,"has_more":false}`
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(body)),
+			}, nil
+		}),
+	}
+
+	sc, err := NewOfflineSyncClient(mockClient, store, OfflineSyncOptions{
+		DeviceID: "dev-sg602-go",
+		OnConflict: func(_ context.Context, evt SyncConflictEvent) {
+			conflicts = append(conflicts, evt)
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewOfflineSyncClient: %v", err)
+	}
+
+	_ = sc.EnqueueLocalMutation(ctx, SyncMutation{
+		MutationID: "mut-valid-go",
+		Table:      "tasks",
+		RecordID:   "rec-valid-go",
+		Op:         "insert",
+		Payload:    json.RawMessage(`{"title":"Valid Go Task"}`),
+	})
+	_ = sc.EnqueueLocalMutation(ctx, SyncMutation{
+		MutationID: "mut-bad-not-null",
+		Table:      "tasks",
+		RecordID:   "rec-existing-bad",
+		Op:         "update",
+		Payload:    json.RawMessage(`{"title":null}`),
+	})
+
+	rep, err := sc.SyncOnce(ctx)
+	if err != nil {
+		t.Fatalf("SyncOnce mixed batch: %v", err)
+	}
+	if rep.Pushed != 2 || rep.Applied != 1 || rep.Rejected != 1 || rep.Pulled != 1 {
+		t.Fatalf("unexpected mixed-batch report: %+v", rep)
+	}
+	if store.PendingCount() != 0 {
+		t.Fatalf("expected empty outbox after rejected_constraint reconciliation, got %d", store.PendingCount())
+	}
+	if rec, ok := store.Record("tasks", "rec-valid-go"); !ok || string(rec.Payload) != `{"title":"Valid Go Task"}` {
+		t.Fatalf("expected valid sibling mutation applied, got ok=%v rec=%+v", ok, rec)
+	}
+	if rec, ok := store.Record("tasks", "rec-existing-bad"); !ok || string(rec.Payload) != `{"title":"Original Valid Title"}` {
+		t.Fatalf("expected rejected_constraint mutation reverted to baseline, got ok=%v rec=%+v", ok, rec)
+	}
+	if len(conflicts) != 1 || conflicts[0].Result.Status != "rejected_constraint" || conflicts[0].Result.ConflictID != "conf-sg602-go" || conflicts[0].Result.ErrorCode != "not_null_violation" {
+		t.Fatalf("expected OnConflict with rejected_constraint metadata, got %+v", conflicts)
+	}
+
+	// Follow-up sync continues cleanly without wedging.
+	_ = sc.EnqueueLocalMutation(ctx, SyncMutation{
+		MutationID: "mut-followup-go",
+		Table:      "tasks",
+		RecordID:   "rec-followup-go",
+		Op:         "insert",
+		Payload:    json.RawMessage(`{"title":"Followup Clean"}`),
+	})
+	rep2, err := sc.SyncOnce(ctx)
+	if err != nil || rep2.Applied != 1 || store.PendingCount() != 0 {
+		t.Fatalf("expected clean follow-up sync, got rep2=%+v err=%v pending=%d", rep2, err, store.PendingCount())
+	}
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
