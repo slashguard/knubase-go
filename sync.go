@@ -225,6 +225,7 @@ type SyncPushResult struct {
 	RevisionID         int64           `json:"revision_id,omitempty"`
 	ClockSkewCorrected bool            `json:"clock_skew_corrected"`
 	ConflictID         string          `json:"conflict_id,omitempty"`
+	ErrorCode          string          `json:"error_code,omitempty"`
 	WinningPayload     json.RawMessage `json:"winning_payload,omitempty"`
 	ServerPayload      json.RawMessage `json:"server_payload,omitempty"`
 	Detail             string          `json:"detail,omitempty"`
@@ -239,9 +240,14 @@ func IsAcceptedSyncStatus(status string) bool {
 }
 
 // IsRejectedSyncStatus reports whether a POST /v1/sync/push per-mutation status represents
-// a server-side rejection/conflict that must be reconciled locally rather than left active.
+// a terminal server-side rejection/conflict (including "rejected_constraint",
+// "rejected_unique_conflict", "rejected_server_authoritative", "rejected_deleted",
+// "stale_event_rejected", "conflict") that must be reconciled locally rather than left active.
 // Fail-closed: any status outside IsAcceptedSyncStatus is treated as rejected.
 func IsRejectedSyncStatus(status string) bool {
+	if status == "rejected_constraint" || status == "rejected_unique_conflict" {
+		return true
+	}
 	return !IsAcceptedSyncStatus(status)
 }
 
@@ -820,6 +826,7 @@ func (s *OfflineSyncClient) drainOutbox(ctx context.Context, report *SyncReport)
 			if !known {
 				continue
 			}
+			delete(byID, res.MutationID)
 			settledInBatch++
 			report.Pushed++
 			rejected := IsRejectedSyncStatus(res.Status)
@@ -873,7 +880,7 @@ func (s *OfflineSyncClient) drainOutbox(ctx context.Context, report *SyncReport)
 			}
 		}
 		if settledInBatch == 0 {
-			return nil
+			return errors.New("knubaseclient: sync push results did not match any pending mutation in batch")
 		}
 	}
 }
