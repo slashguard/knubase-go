@@ -5,12 +5,12 @@ The official public KnuBase Go SDK is distributed from the standalone public rep
 ## Install
 
 ```bash
-go get github.com/slashguard/knubase-go@v0.3.18
+go get github.com/slashguard/knubase-go@v0.3.19
 ```
 
 ### Public Packages
 
-- `github.com/slashguard/knubase-go` — Typed allowlisted `RPC[T]`, durable `SubscribeSSE`, Realtime Presence (`TrackPresence`, `TrackPresenceWithTTL`, `ExpiresAt`), Broadcast (`Seq`) & Replay (`ReplayChannel`), Offline-First Sync (`OfflineSyncClient`, monotonic RFC 9562 `GenerateUUIDv7`, `natural_key` canonical merge, SQLCipher helpers), `pgvector` search, and Hosted MCP (`MCPCall`).
+- `github.com/slashguard/knubase-go` — `Health`, hosted end-user `AppAuth` (`SignUp`, `Login`, `Session`, `Me`, `Logout`), typed allowlisted `RPC[T]`, durable `SubscribeSSE`, Realtime Presence (`TrackPresence`, `TrackPresenceWithTTL`, `ExpiresAt`), Broadcast (`Seq`) & Replay (`ReplayChannel`), Offline-First Sync (`OfflineSyncClient`, monotonic RFC 9562 `GenerateUUIDv7`, `natural_key` canonical merge, SQLCipher helpers), `pgvector` search, and Hosted MCP (`MCPCall`).
 - `github.com/slashguard/knubase-go/kbauth` — Fail-closed Auth & Cedar RBAC middleware/proxy (`kbauth.New`) and local Ed25519 JWKS JWT verification (`kbauth.NewJWKSVerifier`, `JWTMiddleware`).
 - `github.com/slashguard/knubase-go/edge` — Go WASM SDK for KnuBase Edge Functions (`edge.Serve`, `edge.SQL`, `edge.Secret`, `edge.Fetch`, `edge.Log`).
 
@@ -59,6 +59,6 @@ GRANT SELECT ON TABLE public.<table_name> TO knubase_user_sql;
 Prebuilt static `knubase` binaries (`darwin/arm64`, `darwin/amd64`, `linux/amd64`, `linux/arm64`) with SHA-256 verification are published on [github.com/slashguard/knubase-go/releases](https://github.com/slashguard/knubase-go/releases):
 
 ```bash
-curl -fsSL https://github.com/slashguard/knubase-go/releases/download/v0.3.18/install.sh | \
-  KNUBASE_VERSION=v0.3.18 KNUBASE_INSTALL_DIR="$HOME/.local/bin" sh
+curl -fsSL https://github.com/slashguard/knubase-go/releases/download/v0.3.19/install.sh | \
+  KNUBASE_VERSION=v0.3.19 KNUBASE_INSTALL_DIR="$HOME/.local/bin" sh
 ```
