@@ -88,12 +88,19 @@ type MCPToolDefinition struct {
 // Option configures optional Client parameters.
 type Option func(*Client)
 
+func blockRedirects(req *http.Request, _ []*http.Request) error {
+	return fmt.Errorf("%w: refusing HTTP redirect to %q to protect credentials", ErrInvalidConfig, req.URL.String())
+}
+
 // WithHTTPClient overrides the *http.Client used for RPC and MCP requests.
 // SSE streaming clones the transport without a fixed request timeout.
+// CheckRedirect is always enforced to prevent credential leakage on redirects.
 func WithHTTPClient(hc *http.Client) Option {
 	return func(c *Client) {
 		if hc != nil {
-			c.httpClient = hc
+			cp := *hc
+			cp.CheckRedirect = blockRedirects
+			c.httpClient = &cp
 		}
 	}
 }
@@ -102,6 +109,14 @@ func WithHTTPClient(hc *http.Client) Option {
 func WithTenantSlug(slug string) Option {
 	return func(c *Client) {
 		c.tenantSlug = strings.TrimSpace(slug)
+	}
+}
+
+// WithProjectSlug sets an optional X-KnuBase-Project header on every project-scoped request
+// (RPC, SSE, Realtime, Sync, VectorSearch, MCP).
+func WithProjectSlug(slug string) Option {
+	return func(c *Client) {
+		c.projectSlug = strings.TrimSpace(slug)
 	}
 }
 
@@ -128,6 +143,7 @@ type Client struct {
 	baseURL       string
 	apiKey        string
 	tenantSlug    string
+	projectSlug   string
 	httpClient    *http.Client
 	sseRetryDelay time.Duration
 
@@ -140,9 +156,12 @@ type Client struct {
 // New constructs a KnuBase client targeting baseURL using apiKey (kb_pub_ or kb_sec_).
 func New(baseURL, apiKey string, opts ...Option) *Client {
 	c := &Client{
-		baseURL:       strings.TrimRight(strings.TrimSpace(baseURL), "/"),
-		apiKey:        strings.TrimSpace(apiKey),
-		httpClient:    &http.Client{Timeout: 30 * time.Second},
+		baseURL: strings.TrimRight(strings.TrimSpace(baseURL), "/"),
+		apiKey:  strings.TrimSpace(apiKey),
+		httpClient: &http.Client{
+			Timeout:       30 * time.Second,
+			CheckRedirect: blockRedirects,
+		},
 		sseRetryDelay: 250 * time.Millisecond,
 	}
 	for _, opt := range opts {
@@ -182,6 +201,7 @@ func (c *Client) WithAccessToken(token string) *Client {
 		baseURL:       c.baseURL,
 		apiKey:        c.apiKey,
 		tenantSlug:    c.tenantSlug,
+		projectSlug:   c.projectSlug,
 		httpClient:    c.httpClient,
 		sseRetryDelay: c.sseRetryDelay,
 		accessToken:   strings.TrimSpace(token),
@@ -195,6 +215,15 @@ func (c *Client) AccessToken() string {
 	return c.accessToken
 }
 
+func isLoopbackHost(hostname string) bool {
+	switch strings.ToLower(strings.TrimSpace(hostname)) {
+	case "localhost", "127.0.0.1", "::1":
+		return true
+	default:
+		return false
+	}
+}
+
 func (c *Client) validateBase() error {
 	if c == nil {
 		return fmt.Errorf("%w: client is nil", ErrInvalidConfig)
@@ -203,7 +232,13 @@ func (c *Client) validateBase() error {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return fmt.Errorf("%w: invalid baseURL %q", ErrInvalidConfig, c.baseURL)
 	}
-	if hasControlChars(c.apiKey) || hasControlChars(c.tenantSlug) {
+	if u.User != nil {
+		return fmt.Errorf("%w: baseURL must not embed username/password credentials", ErrInvalidConfig)
+	}
+	if u.Scheme == "http" && !isLoopbackHost(u.Hostname()) {
+		return fmt.Errorf("%w: plaintext http:// baseURL is only allowed for localhost/loopback hosts (use https:// for %q)", ErrInvalidConfig, u.Hostname())
+	}
+	if hasControlChars(c.apiKey) || hasControlChars(c.tenantSlug) || hasControlChars(c.projectSlug) {
 		return fmt.Errorf("%w: header value contains control characters", ErrInvalidConfig)
 	}
 	if c.apiKey != "" && !strings.HasPrefix(c.apiKey, "kb_pub_") && !strings.HasPrefix(c.apiKey, "kb_sec_") {
@@ -265,6 +300,9 @@ func (c *Client) applyHeaders(req *http.Request) error {
 	}
 	if c.tenantSlug != "" {
 		req.Header.Set("X-Tenant-Slug", c.tenantSlug)
+	}
+	if c.projectSlug != "" {
+		req.Header.Set("X-KnuBase-Project", c.projectSlug)
 	}
 	return nil
 }

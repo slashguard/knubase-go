@@ -5,7 +5,7 @@ The official public KnuBase Go SDK is distributed from the standalone public rep
 ## Install
 
 ```bash
-go get github.com/slashguard/knubase-go@v0.3.17
+go get github.com/slashguard/knubase-go@v0.3.18
 ```
 
 ### Public Packages
@@ -14,14 +14,21 @@ go get github.com/slashguard/knubase-go@v0.3.17
 - `github.com/slashguard/knubase-go/kbauth` — Fail-closed Auth & Cedar RBAC middleware/proxy (`kbauth.New`) and local Ed25519 JWKS JWT verification (`kbauth.NewJWKSVerifier`, `JWTMiddleware`).
 - `github.com/slashguard/knubase-go/edge` — Go WASM SDK for KnuBase Edge Functions (`edge.Serve`, `edge.SQL`, `edge.Secret`, `edge.Fetch`, `edge.Log`).
 
-## Multi-Tenant Per-Request Tokens & RFC 7807 Errors
+## Hosted Project Selection, Multi-Tenant Per-Request Tokens & RFC 7807 Errors
 
-Share a single `*knubase.Client` across HTTP handlers to reuse the underlying `*http.Client` connection pool, and derive an isolated per-request client with `WithAccessToken`:
+Pass `knubase.WithProjectSlug("<slug>")` to bind every project-scoped request (`RPC`, `SubscribeSSE`, Realtime, Sync, `VectorSearch`, `MCPCall`) to a hosted project via the `X-KnuBase-Project` header.
+
+Share a single `*knubase.Client` across HTTP handlers to reuse the underlying `*http.Client` connection pool, and derive an isolated per-request client with `WithAccessToken` (which preserves `WithProjectSlug` and `WithTenantSlug`):
 
 ```go
-base := knubase.New(apiURL, apiKey, knubase.WithHTTPClient(sharedHTTPClient))
+base := knubase.New(
+    apiURL,
+    apiKey,
+    knubase.WithProjectSlug("harbor-desk"),
+    knubase.WithHTTPClient(sharedHTTPClient),
+)
 
-// Safe across concurrent goroutines (never mutates base):
+// Safe across concurrent goroutines (never mutates base; preserves X-KnuBase-Project):
 reqClient := base.WithAccessToken(userJWT)
 res, err := knubase.RPC[TransferResult](r.Context(), reqClient, "transfer_funds_v1", args)
 if err != nil {
@@ -52,6 +59,6 @@ GRANT SELECT ON TABLE public.<table_name> TO knubase_user_sql;
 Prebuilt static `knubase` binaries (`darwin/arm64`, `darwin/amd64`, `linux/amd64`, `linux/arm64`) with SHA-256 verification are published on [github.com/slashguard/knubase-go/releases](https://github.com/slashguard/knubase-go/releases):
 
 ```bash
-curl -fsSL https://github.com/slashguard/knubase-go/releases/download/v0.3.17/install.sh | \
-  KNUBASE_VERSION=v0.3.17 KNUBASE_INSTALL_DIR="$HOME/.local/bin" sh
+curl -fsSL https://github.com/slashguard/knubase-go/releases/download/v0.3.18/install.sh | \
+  KNUBASE_VERSION=v0.3.18 KNUBASE_INSTALL_DIR="$HOME/.local/bin" sh
 ```
