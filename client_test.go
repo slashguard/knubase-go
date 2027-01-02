@@ -912,3 +912,169 @@ func TestRedirectCredentialLeakBlocked_DefaultAndCustomHTTPClient(t *testing.T) 
 		t.Fatalf("attacker sink received %d hits (credentials leaked across redirect!)", got)
 	}
 }
+
+func TestP2_06_HealthAndAppAuthLifecycle(t *testing.T) {
+	var (
+		mu          sync.Mutex
+		seenPaths   []string
+		seenProject []string
+		seenAuth    []string
+		seenBodies  = map[string]map[string]any{}
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seenPaths = append(seenPaths, r.Method+" "+r.URL.Path)
+		seenProject = append(seenProject, r.Header.Get("X-KnuBase-Project"))
+		seenAuth = append(seenAuth, r.Header.Get("Authorization"))
+		if r.Method == http.MethodPost {
+			var m map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&m); err == nil {
+				seenBodies[r.URL.Path] = m
+			}
+		}
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/health":
+			_, _ = w.Write([]byte(`{"status":"ok","service":"knubase","version":"0.3.18","postgrest_shim_enabled":false}`))
+		case "/v1/app/auth/signup":
+			_, _ = w.Write([]byte(`{"access_token":"kb_app_go_signup","refresh_token":"rt_go_1","user_id":"u-go-1","email":"crew@harbor.test","project_slug":"harbor-desk"}`))
+		case "/v1/app/auth/login":
+			_, _ = w.Write([]byte(`{"access_token":"kb_app_go_login","refresh_token":"rt_go_2","user_id":"u-go-1","email":"crew@harbor.test","project_slug":"harbor-desk"}`))
+		case "/v1/app/auth/session":
+			_, _ = w.Write([]byte(`{"authenticated":true,"user":{"id":"u-go-1","type":"app_user","email":"crew@harbor.test","project_slug":"harbor-desk","role":"member"}}`))
+		case "/v1/app/auth/me":
+			_, _ = w.Write([]byte(`{"id":"u-go-1","type":"app_user","email":"crew@harbor.test","project_slug":"harbor-desk","role":"member"}`))
+		case "/v1/app/auth/logout":
+			_, _ = w.Write([]byte(`{"revoked":true}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":"not_found"}`))
+		}
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL, "kb_pub_go_p206", WithProjectSlug("harbor-desk"), WithTenantSlug("acme"))
+	ctx := context.Background()
+
+	// 1. Health()
+	h, err := c.Health(ctx)
+	if err != nil {
+		t.Fatalf("Health failed: %v", err)
+	}
+	if h.Status != "ok" || h.Service != "knubase" || h.PostgRESTShimEnabled {
+		t.Fatalf("unexpected Health response: %+v", h)
+	}
+	if h.Raw["version"] != "0.3.18" {
+		t.Fatalf("expected Health.Raw[version]=0.3.18, got %#v", h.Raw["version"])
+	}
+
+	// 2. AppAuth().SignUp / Login / Session / Me / Logout
+	su, err := c.AppAuth().SignUp(ctx, AppAuthSignUpRequest{
+		Email:       "crew@harbor.test",
+		Password:    "StrongPass!123",
+		DisplayName: "Harbor Crew",
+		TTLSeconds:  3600,
+	})
+	if err != nil {
+		t.Fatalf("AppAuth.SignUp failed: %v", err)
+	}
+	if su.AccessToken != "kb_app_go_signup" || c.AccessToken() != "kb_app_go_signup" {
+		t.Fatalf("expected signup token attached to client, got resp=%q client=%q", su.AccessToken, c.AccessToken())
+	}
+
+	li, err := c.AppAuth().Login(ctx, AppAuthLoginRequest{
+		Email:    "crew@harbor.test",
+		Password: "StrongPass!123",
+	})
+	if err != nil {
+		t.Fatalf("AppAuth.Login failed: %v", err)
+	}
+	if li.AccessToken != "kb_app_go_login" || c.AccessToken() != "kb_app_go_login" {
+		t.Fatalf("expected login token attached to client, got resp=%q client=%q", li.AccessToken, c.AccessToken())
+	}
+
+	sess, err := c.AppAuth().Session(ctx)
+	if err != nil {
+		t.Fatalf("AppAuth.Session failed: %v", err)
+	}
+	if !sess.Authenticated || sess.User == nil || sess.User.ID != "u-go-1" {
+		t.Fatalf("unexpected AppAuth.Session response: %+v", sess)
+	}
+
+	me, err := c.AppAuth().Me(ctx)
+	if err != nil {
+		t.Fatalf("AppAuth.Me failed: %v", err)
+	}
+	if me.ID != "u-go-1" || me.Type != "app_user" || me.ProjectSlug != "harbor-desk" {
+		t.Fatalf("unexpected AppAuth.Me response: %+v", me)
+	}
+
+	lo, err := c.AppAuth().Logout(ctx, &AppAuthLogoutRequest{RefreshToken: "rt_go_2"})
+	if err != nil {
+		t.Fatalf("AppAuth.Logout failed: %v", err)
+	}
+	if !lo.Revoked {
+		t.Fatalf("expected Revoked=true, got %+v", lo)
+	}
+	if c.AccessToken() != "" {
+		t.Fatalf("expected client access token cleared after Logout, got %q", c.AccessToken())
+	}
+
+	wantPaths := []string{
+		"GET /v1/health",
+		"POST /v1/app/auth/signup",
+		"POST /v1/app/auth/login",
+		"GET /v1/app/auth/session",
+		"GET /v1/app/auth/me",
+		"POST /v1/app/auth/logout",
+	}
+	if len(seenPaths) != len(wantPaths) {
+		t.Fatalf("expected %d requests, got %d: %v", len(wantPaths), len(seenPaths), seenPaths)
+	}
+	for i, want := range wantPaths {
+		if seenPaths[i] != want {
+			t.Fatalf("request %d: got %q, want %q", i, seenPaths[i], want)
+		}
+		if seenProject[i] != "harbor-desk" {
+			t.Fatalf("request %d: X-KnuBase-Project=%q, want harbor-desk", i, seenProject[i])
+		}
+	}
+	if seenAuth[3] != "Bearer kb_app_go_login" || seenAuth[4] != "Bearer kb_app_go_login" || seenAuth[5] != "Bearer kb_app_go_login" {
+		t.Fatalf("expected login bearer token on session/me/logout, got %v", seenAuth)
+	}
+	if seenBodies["/v1/app/auth/signup"]["project_slug"] != "harbor-desk" {
+		t.Fatalf("expected signup body project_slug defaulted from WithProjectSlug, got %#v", seenBodies["/v1/app/auth/signup"])
+	}
+	if seenBodies["/v1/app/auth/login"]["project_slug"] != "harbor-desk" {
+		t.Fatalf("expected login body project_slug defaulted from WithProjectSlug, got %#v", seenBodies["/v1/app/auth/login"])
+	}
+	if seenBodies["/v1/app/auth/logout"]["refresh_token"] != "rt_go_2" {
+		t.Fatalf("expected logout body refresh_token=rt_go_2, got %#v", seenBodies["/v1/app/auth/logout"])
+	}
+
+	// Negative controls: missing credentials & CRLF fail closed before network.
+	if _, err := c.AppAuth().Login(ctx, AppAuthLoginRequest{Email: "", Password: "x"}); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("expected ErrInvalidConfig for empty email, got %v", err)
+	}
+	if _, err := c.AppAuth().Logout(ctx, &AppAuthLogoutRequest{RefreshToken: "bad\r\ntok"}); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("expected ErrInvalidConfig for CRLF refresh_token, got %v", err)
+	}
+
+	// Logout clears local token even when upstream returns HTTP 500.
+	failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/problem+json")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"title":"Internal Error","detail":"boom"}`))
+	}))
+	defer failSrv.Close()
+	cFail := New(failSrv.URL, "kb_pub_go_p206", WithAccessToken("kb_app_stale_tok"))
+	if _, err := cFail.AppAuth().Logout(ctx, nil); err == nil {
+		t.Fatalf("expected error from 500 logout")
+	}
+	if cFail.AccessToken() != "" {
+		t.Fatalf("expected access token cleared even on logout error, got %q", cFail.AccessToken())
+	}
+}
