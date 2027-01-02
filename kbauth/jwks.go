@@ -189,10 +189,19 @@ func WithStaticJWKS(jwks JWKSResponse) JWKSOption {
 	}
 }
 
+// WithJWKSAllowInsecureHTTP explicitly permits plaintext http:// JWKS URLs for non-localhost hosts.
+// Defaults to false (HTTPS required for remote hosts).
+func WithJWKSAllowInsecureHTTP(allow bool) JWKSOption {
+	return func(v *JWKSVerifier) {
+		v.allowInsecureHTTP = allow
+	}
+}
+
 // JWKSVerifier verifies KnuBase Ed25519 (EdDSA) JWT access tokens locally using public keys
 // fetched from GET /.well-known/jwks.json (or statically provided via WithStaticJWKS).
 type JWKSVerifier struct {
-	jwksURL          string
+	jwksURL           string
+	allowInsecureHTTP bool
 	expectedIssuer   string
 	expectedAudience string
 	expectedTenantID string
@@ -319,6 +328,9 @@ func (v *JWKSVerifier) refreshLocked(ctx context.Context) error {
 			return nil
 		}
 		return ErrUpstream
+	}
+	if err := validateBaseURL(v.jwksURL, v.allowInsecureHTTP); err != nil {
+		return err
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, v.jwksURL, nil)

@@ -224,21 +224,47 @@ func TestSQLCipherHelpers_RawKeyInitPragmasAndCrashSafeRotate(t *testing.T) {
 		}
 	}
 
-	// SQLCipherCrashSafeRotateSQL
+	// SQLCipherCrashSafeRotateSQL (2-arg form emits explicit user_version & application_id pragmas)
 	rotateSQL, err := SQLCipherCrashSafeRotateSQL("/var/lib/knubase/it's-new.db", dek)
 	if err != nil {
 		t.Fatalf("SQLCipherCrashSafeRotateSQL failed: %v", err)
 	}
-	if strings.Contains(strings.ToLower(rotateSQL), "pragma rekey") {
+	if strings.Contains(strings.ToLower(rotateSQL), "pragma rekey ") || strings.Contains(strings.ToLower(rotateSQL), "pragma rekey=") {
 		t.Fatalf("rotation SQL must never use power-loss-unsafe PRAGMA rekey: %s", rotateSQL)
 	}
 	wantRotate := strings.Join([]string{
 		fmt.Sprintf(`ATTACH DATABASE '/var/lib/knubase/it''s-new.db' AS rekeyed KEY "x'%s'";`, expectedHex),
 		"SELECT sqlcipher_export('rekeyed');",
+		"PRAGMA rekeyed.user_version = 0;",
+		"PRAGMA rekeyed.application_id = 0;",
 		"DETACH DATABASE rekeyed;",
 	}, "\n")
 	if rotateSQL != wantRotate {
 		t.Fatalf("unexpected rotation SQL:\n got:\n%s\nwant:\n%s", rotateSQL, wantRotate)
+	}
+
+	// SQLCipherCrashSafeRotateSQL (3-arg form preserves explicit non-zero SQLite header markers, L33)
+	rotateWithMarkers, err := SQLCipherCrashSafeRotateSQL("/var/lib/knubase/rotated.db", dek, SQLCipherDatabaseMarkers{
+		UserVersion:   14,
+		ApplicationID: 0x4b4e5542,
+	})
+	if err != nil {
+		t.Fatalf("SQLCipherCrashSafeRotateSQL(markers) failed: %v", err)
+	}
+	wantMarkers := strings.Join([]string{
+		fmt.Sprintf(`ATTACH DATABASE '/var/lib/knubase/rotated.db' AS rekeyed KEY "x'%s'";`, expectedHex),
+		"SELECT sqlcipher_export('rekeyed');",
+		"PRAGMA rekeyed.user_version = 14;",
+		"PRAGMA rekeyed.application_id = 1263424834;",
+		"DETACH DATABASE rekeyed;",
+	}, "\n")
+	if rotateWithMarkers != wantMarkers {
+		t.Fatalf("unexpected marker rotation SQL:\n got:\n%s\nwant:\n%s", rotateWithMarkers, wantMarkers)
+	}
+
+	// Reject multiple marker structs fail-closed
+	if _, err := SQLCipherCrashSafeRotateSQL("/tmp/a.db", dek, SQLCipherDatabaseMarkers{}, SQLCipherDatabaseMarkers{}); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("expected ErrInvalidConfig for >1 markers, got %v", err)
 	}
 
 	// Reject empty or control-char path

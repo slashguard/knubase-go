@@ -14,7 +14,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"path"
 	"strings"
@@ -206,20 +208,33 @@ func WithTenantID(tenantID string) Option {
 	}
 }
 
+// WithAllowInsecureHTTP explicitly permits plaintext http:// baseURLs for non-localhost hosts
+// (e.g. private LAN development). Defaults to false (HTTPS required for remote hosts).
+func WithAllowInsecureHTTP(allow bool) Option {
+	return func(c *Client) {
+		c.allowInsecureHTTP = allow
+	}
+}
+
 type principalCacheEntry struct {
-	val       Principal
-	expiresAt time.Time
+	val          Principal
+	expiresAt    time.Time
+	authDigest   string
+	cookieDigest string
 }
 
 type authzCacheEntry struct {
-	val       CheckResponse
-	expiresAt time.Time
+	val          CheckResponse
+	expiresAt    time.Time
+	authDigest   string
+	cookieDigest string
 }
 
 // Client delegates authentication, Cedar RBAC authorization, and auth proxying to KnuBase.
 type Client struct {
-	baseURL          string
-	parsedBaseURL    *url.URL
+	baseURL           string
+	parsedBaseURL     *url.URL
+	allowInsecureHTTP bool
 	timeout          time.Duration
 	cacheTTL         time.Duration
 	httpClient       *http.Client
@@ -236,6 +251,33 @@ type Client struct {
 	mu             sync.RWMutex
 	principalCache map[string]principalCacheEntry
 	authzCache     map[string]authzCacheEntry
+}
+
+func isLoopbackHost(hostname string) bool {
+	switch strings.ToLower(strings.TrimSpace(hostname)) {
+	case "localhost", "127.0.0.1", "::1":
+		return true
+	default:
+		return false
+	}
+}
+
+func validateBaseURL(rawURL string, allowInsecureHTTP bool) error {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return fmt.Errorf("%w: baseURL is empty", ErrUpstream)
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("%w: invalid baseURL %q", ErrUpstream, rawURL)
+	}
+	if u.User != nil {
+		return fmt.Errorf("%w: baseURL must not embed username/password credentials", ErrUpstream)
+	}
+	if u.Scheme == "http" && !allowInsecureHTTP && !isLoopbackHost(u.Hostname()) {
+		return fmt.Errorf("%w: plaintext http:// baseURL is only allowed for localhost/loopback hosts (use https:// for %q)", ErrUpstream, u.Hostname())
+	}
+	return nil
 }
 
 func blockRedirects(_ *http.Request, _ []*http.Request) error {
@@ -283,6 +325,7 @@ func New(baseURL string, opts ...Option) *Client {
 			WithJWKSHTTPClient(c.httpClient),
 			WithJWKSClock(c.clock),
 			WithJWKSExpectedTenantID(c.expectedTenantID),
+			WithJWKSAllowInsecureHTTP(c.allowInsecureHTTP),
 		)
 	}
 	return c
@@ -440,8 +483,8 @@ func (c *Client) Authenticate(ctx context.Context, authHeader, apiKey, sessionCo
 		return p, nil
 	}
 
-	if c.baseURL == "" {
-		return nil, ErrUpstream
+	if err := validateBaseURL(c.baseURL, c.allowInsecureHTTP); err != nil {
+		return nil, err
 	}
 
 	useAppAuth := c.isAppAuthRequest(authHeader, sessionCookie)
@@ -509,13 +552,22 @@ func (c *Client) Authenticate(ctx context.Context, authHeader, apiKey, sessionCo
 	}
 
 	if c.cacheTTL > 0 {
+		var authDigest, cookieDigest string
+		if trimmedAuth := strings.TrimSpace(authHeader); trimmedAuth != "" {
+			authDigest = c.cacheKey("cred_auth", trimmedAuth)
+		}
+		if trimmedCookie := strings.TrimSpace(sessionCookie); trimmedCookie != "" {
+			cookieDigest = c.cacheKey("cred_cookie", trimmedCookie)
+		}
 		c.mu.Lock()
 		if len(c.principalCache) >= maxCacheEntries {
 			c.principalCache = make(map[string]principalCacheEntry)
 		}
 		c.principalCache[key] = principalCacheEntry{
-			val:       p,
-			expiresAt: c.now().Add(c.cacheTTL),
+			val:          p,
+			expiresAt:    c.now().Add(c.cacheTTL),
+			authDigest:   authDigest,
+			cookieDigest: cookieDigest,
 		}
 		c.mu.Unlock()
 	}
@@ -537,8 +589,11 @@ func (c *Client) Authorize(ctx context.Context, authHeader, apiKey, sessionCooki
 		}, err
 	}
 
-	if c == nil || c.baseURL == "" {
+	if c == nil {
 		return failClosed("upstream_unconfigured", ErrUpstream)
+	}
+	if err := validateBaseURL(c.baseURL, c.allowInsecureHTTP); err != nil {
+		return failClosed("insecure_upstream_url", err)
 	}
 	if !hasCredentials(authHeader, apiKey, sessionCookie) {
 		return failClosed("unauthenticated", ErrUnauthenticated)
@@ -633,13 +688,22 @@ func (c *Client) Authorize(ctx context.Context, authHeader, apiKey, sessionCooki
 	}
 
 	if c.cacheTTL > 0 {
+		var authDigest, cookieDigest string
+		if trimmedAuth := strings.TrimSpace(authHeader); trimmedAuth != "" {
+			authDigest = c.cacheKey("cred_auth", trimmedAuth)
+		}
+		if trimmedCookie := strings.TrimSpace(sessionCookie); trimmedCookie != "" {
+			cookieDigest = c.cacheKey("cred_cookie", trimmedCookie)
+		}
 		c.mu.Lock()
 		if len(c.authzCache) >= maxCacheEntries {
 			c.authzCache = make(map[string]authzCacheEntry)
 		}
 		c.authzCache[key] = authzCacheEntry{
-			val:       out,
-			expiresAt: c.now().Add(c.cacheTTL),
+			val:          out,
+			expiresAt:    c.now().Add(c.cacheTTL),
+			authDigest:   authDigest,
+			cookieDigest: cookieDigest,
 		}
 		c.mu.Unlock()
 	}
@@ -650,8 +714,11 @@ func (c *Client) Authorize(ctx context.Context, authHeader, apiKey, sessionCooki
 
 // Permissions fetches the server-authoritative Cedar permission matrix from KnuBase GET /v1/authz/permissions.
 func (c *Client) Permissions(ctx context.Context, authHeader, apiKey, sessionCookie string) (*PermissionsResponse, error) {
-	if c == nil || c.baseURL == "" {
+	if c == nil {
 		return nil, ErrUpstream
+	}
+	if err := validateBaseURL(c.baseURL, c.allowInsecureHTTP); err != nil {
+		return nil, err
 	}
 	if !hasCredentials(authHeader, apiKey, sessionCookie) {
 		return nil, ErrUnauthenticated
@@ -744,11 +811,88 @@ func validateProxyPath(u *url.URL) (string, bool) {
 	return cleaned, true
 }
 
+func isCacheEvictingAuthPath(cleanPath string) bool {
+	switch cleanPath {
+	case "/v1/auth/logout", "/v1/app/auth/logout", "/v1/auth/reset-password", "/v1/app/auth/reset-password":
+		return true
+	default:
+		return false
+	}
+}
+
+func extractClientIP(remoteAddr string) string {
+	trimmed := strings.TrimSpace(remoteAddr)
+	if trimmed == "" {
+		return ""
+	}
+	host := trimmed
+	if h, _, err := net.SplitHostPort(trimmed); err == nil {
+		host = h
+	}
+	host = strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(host), "]"), "[")
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return ""
+	}
+	return addr.Unmap().String()
+}
+
+func (c *Client) evictCachesForProxyRequest(r *http.Request) {
+	if c == nil || r == nil {
+		return
+	}
+	authHeader := strings.TrimSpace(r.Header.Get("Authorization"))
+	var authDigest string
+	if authHeader != "" {
+		authDigest = c.cacheKey("cred_auth", authHeader)
+	}
+	cookieDigests := make([]string, 0, 2)
+	for _, cookieName := range []string{SessionCookieName, AppSessionCookieName} {
+		if ck, err := r.Cookie(cookieName); err == nil {
+			if val := strings.TrimSpace(ck.Value); val != "" {
+				cookieDigests = append(cookieDigests, c.cacheKey("cred_cookie", val))
+			}
+		}
+	}
+	matchesCookie := func(digest string) bool {
+		if digest == "" {
+			return false
+		}
+		for _, cd := range cookieDigests {
+			if digest == cd {
+				return true
+			}
+		}
+		return false
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if authDigest == "" && len(cookieDigests) == 0 {
+		// Body-only logout / reset-password (e.g. refresh_token in JSON body without cookie/Bearer):
+		// fail closed by flushing cached principals and authz decisions.
+		c.principalCache = make(map[string]principalCacheEntry)
+		c.authzCache = make(map[string]authzCacheEntry)
+		return
+	}
+	for k, entry := range c.principalCache {
+		if (authDigest != "" && entry.authDigest == authDigest) || matchesCookie(entry.cookieDigest) {
+			delete(c.principalCache, k)
+		}
+	}
+	for k, entry := range c.authzCache {
+		if (authDigest != "" && entry.authDigest == authDigest) || matchesCookie(entry.cookieDigest) {
+			delete(c.authzCache, k)
+		}
+	}
+}
+
 // ProxyAuth safely reverse-proxies /v1/auth/*, /v1/app/auth/*, and /v1/authz/* requests to KnuBase.
-// It rejects path traversal, double-encoding, and query/fragment injection attempts, and preserves
-// Set-Cookie, Authorization, X-API-Key, X-KnuBase-Key, X-KnuBase-Project, X-Tenant-Slug, and Cookie headers.
+// It rejects path traversal, double-encoding, and query/fragment injection attempts, preserves
+// Set-Cookie, Authorization, X-API-Key, X-KnuBase-Key, X-KnuBase-Project, X-Tenant-Slug, Cookie,
+// Origin, Referer, Sec-Fetch-*, and X-Forwarded-For headers, and evicts cached principals on /logout.
 func (c *Client) ProxyAuth(w http.ResponseWriter, r *http.Request) {
-	if c == nil || c.baseURL == "" {
+	if c == nil || validateBaseURL(c.baseURL, c.allowInsecureHTTP) != nil {
 		writeJSONError(w, http.StatusBadGateway, "auth service unavailable")
 		return
 	}
@@ -798,10 +942,32 @@ func (c *Client) ProxyAuth(w http.ResponseWriter, r *http.Request) {
 		"Accept",
 		"User-Agent",
 		"X-Request-ID",
+		"Origin",
+		"Referer",
 	} {
 		for _, val := range r.Header.Values(hdr) {
 			upReq.Header.Add(hdr, val)
 		}
+	}
+	for hdr, vals := range r.Header {
+		if strings.HasPrefix(strings.ToLower(hdr), "sec-fetch-") {
+			for _, val := range vals {
+				upReq.Header.Add(hdr, val)
+			}
+		}
+	}
+
+	var priorXFF []string
+	for _, v := range r.Header.Values("X-Forwarded-For") {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			priorXFF = append(priorXFF, trimmed)
+		}
+	}
+	if clientIP := extractClientIP(r.RemoteAddr); clientIP != "" {
+		priorXFF = append(priorXFF, clientIP)
+	}
+	if len(priorXFF) > 0 {
+		upReq.Header.Set("X-Forwarded-For", strings.Join(priorXFF, ", "))
 	}
 
 	resp, err := c.httpClient.Do(upReq)
@@ -810,6 +976,10 @@ func (c *Client) ProxyAuth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer resp.Body.Close()
+
+	if r.Method == http.MethodPost && isCacheEvictingAuthPath(cleanPath) {
+		c.evictCachesForProxyRequest(r)
+	}
 
 	for _, hdr := range []string{"Content-Type", "Cache-Control", "X-Request-ID", "Set-Cookie"} {
 		for _, val := range resp.Header.Values(hdr) {

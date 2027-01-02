@@ -424,3 +424,269 @@ func TestClientConcurrentRaceSafety(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestHTTPSFailClosed_ClientAndJWKS(t *testing.T) {
+	t.Parallel()
+
+	// Negative controls: remote plaintext http:// fails closed across Authenticate, Authorize, Permissions, ProxyAuth, and JWKSVerifier.
+	insecureClient := New("http://api.knubase.com")
+	if _, err := insecureClient.Authenticate(context.Background(), "Bearer kb_sess_1", "", ""); !errors.Is(err, ErrUpstream) {
+		t.Fatalf("Authenticate remote http:// = %v, want ErrUpstream", err)
+	}
+	if res, err := insecureClient.Authorize(context.Background(), "Bearer kb_sess_1", "", "", CheckRequest{Action: "data:read"}); !errors.Is(err, ErrUpstream) || res.Allowed {
+		t.Fatalf("Authorize remote http:// = (%+v, %v), want denied + ErrUpstream", res, err)
+	}
+	if _, err := insecureClient.Permissions(context.Background(), "Bearer kb_sess_1", "", ""); !errors.Is(err, ErrUpstream) {
+		t.Fatalf("Permissions remote http:// = %v, want ErrUpstream", err)
+	}
+	rec := httptest.NewRecorder()
+	insecureClient.ProxyAuth(rec, httptest.NewRequest(http.MethodGet, "https://app.example/v1/auth/me", nil))
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("ProxyAuth remote http:// status = %d, want 502", rec.Code)
+	}
+
+	insecureJWKS := NewJWKSVerifier("http://api.knubase.com")
+	if err := insecureJWKS.Refresh(context.Background()); !errors.Is(err, ErrUpstream) {
+		t.Fatalf("JWKSVerifier.Refresh remote http:// = %v, want ErrUpstream", err)
+	}
+
+	// Embedded credentials in URL also fail closed.
+	credClient := New("https://user:pass@api.knubase.com")
+	if _, err := credClient.Authenticate(context.Background(), "Bearer kb_sess_1", "", ""); !errors.Is(err, ErrUpstream) {
+		t.Fatalf("Authenticate embedded-creds URL = %v, want ErrUpstream", err)
+	}
+
+	// Positive control: loopback http://127.0.0.1 is permitted.
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(Principal{ID: "u-1", TenantID: "t-1", Role: "member"})
+	}))
+	defer upstream.Close()
+	localClient := New(upstream.URL)
+	if p, err := localClient.Authenticate(context.Background(), "Bearer kb_sess_1", "", ""); err != nil || p.ID != "u-1" {
+		t.Fatalf("Authenticate loopback http:// failed: p=%+v err=%v", p, err)
+	}
+}
+
+func TestProxyAuth_ForwardsCSRFAndClientIPHeaders(t *testing.T) {
+	type capturedHeaders struct {
+		Origin        string
+		Referer       string
+		SecFetchSite  string
+		SecFetchMode  string
+		SecFetchDest  string
+		SecFetchUser  string
+		XForwardedFor string
+	}
+	var got capturedHeaders
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = capturedHeaders{
+			Origin:        r.Header.Get("Origin"),
+			Referer:       r.Header.Get("Referer"),
+			SecFetchSite:  r.Header.Get("Sec-Fetch-Site"),
+			SecFetchMode:  r.Header.Get("Sec-Fetch-Mode"),
+			SecFetchDest:  r.Header.Get("Sec-Fetch-Dest"),
+			SecFetchUser:  r.Header.Get("Sec-Fetch-User"),
+			XForwardedFor: r.Header.Get("X-Forwarded-For"),
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+
+	client := New(upstream.URL)
+	mux := http.NewServeMux()
+	client.MountAuthRoutes(mux)
+
+	t.Run("forwards Origin, Referer, Sec-Fetch-*, and direct RemoteAddr IP", func(t *testing.T) {
+		got = capturedHeaders{}
+		req := httptest.NewRequest(http.MethodPost, "https://app.customer.test/v1/app/auth/logout", strings.NewReader(`{}`))
+		req.RemoteAddr = "198.51.100.42:54321"
+		req.Header.Set("Origin", "https://evil.attacker.test")
+		req.Header.Set("Referer", "https://evil.attacker.test/csrf.html")
+		req.Header.Set("Sec-Fetch-Site", "cross-site")
+		req.Header.Set("Sec-Fetch-Mode", "cors")
+		req.Header.Set("Sec-Fetch-Dest", "empty")
+		req.Header.Set("Sec-Fetch-User", "?1")
+		req.AddCookie(&http.Cookie{Name: AppSessionCookieName, Value: "kb_app_sess_csrf_test"})
+
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+		if got.Origin != "https://evil.attacker.test" {
+			t.Fatalf("Origin = %q, want %q", got.Origin, "https://evil.attacker.test")
+		}
+		if got.Referer != "https://evil.attacker.test/csrf.html" {
+			t.Fatalf("Referer = %q, want %q", got.Referer, "https://evil.attacker.test/csrf.html")
+		}
+		if got.SecFetchSite != "cross-site" || got.SecFetchMode != "cors" || got.SecFetchDest != "empty" || got.SecFetchUser != "?1" {
+			t.Fatalf("Sec-Fetch-* headers = %+v, want all forwarded", got)
+		}
+		if got.XForwardedFor != "198.51.100.42" {
+			t.Fatalf("X-Forwarded-For = %q, want %q", got.XForwardedFor, "198.51.100.42")
+		}
+	})
+
+	t.Run("preserves existing X-Forwarded-For chain and appends peer IP without collapsing clients", func(t *testing.T) {
+		got = capturedHeaders{}
+		req := httptest.NewRequest(http.MethodPost, "https://app.customer.test/v1/auth/login", strings.NewReader(`{}`))
+		req.RemoteAddr = "10.0.0.5:12345"
+		req.Header.Set("X-Forwarded-For", "203.0.113.7")
+		req.Header.Set("Origin", "https://app.customer.test")
+
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+		if got.XForwardedFor != "203.0.113.7, 10.0.0.5" {
+			t.Fatalf("X-Forwarded-For = %q, want %q", got.XForwardedFor, "203.0.113.7, 10.0.0.5")
+		}
+	})
+}
+
+func TestProxyAuth_EvictsPrincipalAndAuthzCacheOnLogout(t *testing.T) {
+	var mu sync.Mutex
+	revoked := map[string]bool{}
+	var meHits atomic.Int32
+	var authzHits atomic.Int32
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		token := strings.TrimPrefix(strings.TrimSpace(r.Header.Get("Authorization")), "Bearer ")
+		if token == "" {
+			if ck, err := r.Cookie(AppSessionCookieName); err == nil {
+				token = ck.Value
+			} else if ck, err := r.Cookie(SessionCookieName); err == nil {
+				token = ck.Value
+			}
+		}
+
+		switch r.URL.Path {
+		case "/v1/app/auth/me", "/v1/auth/me":
+			meHits.Add(1)
+			mu.Lock()
+			isRevoked := revoked[token]
+			mu.Unlock()
+			if isRevoked || token == "" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(Principal{
+				ID:          "user-" + token,
+				Type:        "app_user",
+				TenantID:    "tenant-1",
+				ProjectSlug: "shop",
+				Role:        "member",
+			})
+		case "/v1/authz/check":
+			authzHits.Add(1)
+			mu.Lock()
+			isRevoked := revoked[token]
+			mu.Unlock()
+			if isRevoked || token == "" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(CheckResponse{
+				Allowed:     true,
+				Decision:    "allow",
+				PrincipalID: "user-" + token,
+				TenantID:    "tenant-1",
+				Role:        "member",
+				Action:      "orders:write",
+			})
+		case "/v1/app/auth/logout", "/v1/auth/logout":
+			if token != "" {
+				mu.Lock()
+				revoked[token] = true
+				mu.Unlock()
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"revoked":true}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer upstream.Close()
+
+	client := New(
+		upstream.URL,
+		WithCacheTTL(30*time.Second),
+		WithAutoJWKS(false),
+	)
+	mux := http.NewServeMux()
+	client.MountAuthRoutes(mux)
+
+	ctx := context.Background()
+
+	// 1. Warm principal + authz caches for User A (cookie) and User B (bearer).
+	if pA, err := client.Authenticate(ctx, "", "kb_pub_shop", "kb_app_sess_userA"); err != nil || pA.ID != "user-kb_app_sess_userA" {
+		t.Fatalf("Authenticate userA = %+v, %v", pA, err)
+	}
+	if _, err := client.Authorize(ctx, "", "kb_pub_shop", "kb_app_sess_userA", CheckRequest{Action: "orders:write"}); err != nil {
+		t.Fatalf("Authorize userA = %v", err)
+	}
+	if pB, err := client.Authenticate(ctx, "Bearer kb_app_sess_userB", "kb_pub_shop", ""); err != nil || pB.ID != "user-kb_app_sess_userB" {
+		t.Fatalf("Authenticate userB = %+v, %v", pB, err)
+	}
+	if meHits.Load() != 2 || authzHits.Load() != 1 {
+		t.Fatalf("initial hits = me:%d authz:%d, want me:2 authz:1", meHits.Load(), authzHits.Load())
+	}
+
+	// Confirm both are served from the 30s cache before logout.
+	if _, err := client.Authenticate(ctx, "", "kb_pub_shop", "kb_app_sess_userA"); err != nil {
+		t.Fatalf("cached Authenticate userA = %v", err)
+	}
+	if _, err := client.Authenticate(ctx, "Bearer kb_app_sess_userB", "kb_pub_shop", ""); err != nil {
+		t.Fatalf("cached Authenticate userB = %v", err)
+	}
+	if meHits.Load() != 2 {
+		t.Fatalf("expected cache hit before logout, meHits = %d", meHits.Load())
+	}
+
+	// 2. Proxy POST /v1/app/auth/logout for User A -> immediately evicts User A's principal & authz cache!
+	logoutReq := httptest.NewRequest(http.MethodPost, "https://app.customer.test/v1/app/auth/logout", strings.NewReader(`{}`))
+	logoutReq.AddCookie(&http.Cookie{Name: AppSessionCookieName, Value: "kb_app_sess_userA"})
+	logoutRec := httptest.NewRecorder()
+	mux.ServeHTTP(logoutRec, logoutReq)
+	if logoutRec.Code != http.StatusOK {
+		t.Fatalf("logout status = %d, want 200", logoutRec.Code)
+	}
+
+	// User A must immediately fail closed with ErrUnauthenticated (not served stale from 30s cache).
+	if _, err := client.Authenticate(ctx, "", "kb_pub_shop", "kb_app_sess_userA"); !errors.Is(err, ErrUnauthenticated) {
+		t.Fatalf("post-logout Authenticate userA err = %v, want ErrUnauthenticated", err)
+	}
+	if res, err := client.Authorize(ctx, "", "kb_pub_shop", "kb_app_sess_userA", CheckRequest{Action: "orders:write"}); !errors.Is(err, ErrUnauthenticated) || (res != nil && res.Allowed) {
+		t.Fatalf("post-logout Authorize userA = (%+v, %v), want denied ErrUnauthenticated", res, err)
+	}
+
+	// User B's cache entry remains warm (zero extra upstream hit for User B).
+	hitsBeforeB := meHits.Load()
+	if pB, err := client.Authenticate(ctx, "Bearer kb_app_sess_userB", "kb_pub_shop", ""); err != nil || pB.ID != "user-kb_app_sess_userB" {
+		t.Fatalf("userB Authenticate after userA logout = %+v, %v", pB, err)
+	}
+	if meHits.Load() != hitsBeforeB {
+		t.Fatalf("userB cache was unexpectedly evicted: hits went from %d to %d", hitsBeforeB, meHits.Load())
+	}
+
+	// 3. Body-only logout (no Authorization or Cookie header) flushes cache fail-closed.
+	mu.Lock()
+	revoked["kb_app_sess_userB"] = true
+	mu.Unlock()
+	bodyOnlyLogout := httptest.NewRequest(http.MethodPost, "https://app.customer.test/v1/auth/logout", strings.NewReader(`{"refresh_token":"kb_ref_b"}`))
+	bodyRec := httptest.NewRecorder()
+	mux.ServeHTTP(bodyRec, bodyOnlyLogout)
+	if bodyRec.Code != http.StatusOK {
+		t.Fatalf("body-only logout status = %d, want 200", bodyRec.Code)
+	}
+	if _, err := client.Authenticate(ctx, "Bearer kb_app_sess_userB", "kb_pub_shop", ""); !errors.Is(err, ErrUnauthenticated) {
+		t.Fatalf("post body-only logout Authenticate userB err = %v, want ErrUnauthenticated", err)
+	}
+}

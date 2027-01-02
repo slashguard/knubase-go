@@ -168,7 +168,7 @@ func TestV0313Lane1_K1217_PresenceTTL_ExpiresAt_BroadcastSeq_And_ReplayRecovery(
 		}
 	})
 
-	c := New("http://knubase.local", "kb_pub_k1217", WithHTTPClient(&http.Client{
+	c := New("https://knubase.local", "kb_pub_k1217", WithHTTPClient(&http.Client{
 		Transport: handlerRoundTripper{h: handler},
 	}))
 	ctx := context.Background()

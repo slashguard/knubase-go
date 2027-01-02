@@ -48,13 +48,14 @@ type EnableExtensionResponse struct {
 //     FORCE ROW LEVEL SECURITY enforced.
 //   - Prefer placing tenant vector tables in the `app` schema (Schema: "app"),
 //     where default privileges grant `knubase_app` and `knubase_user_sql` table access.
-//   - Schema defaults to "public" on the server when omitted. If a vector table is
-//     migrated into `public` (or via ADMIN_DATABASE_URL without default privileges),
+//   - Schema defaults to "app" when omitted in the Go SDK, matching Blueprint and
+//     Studio tenant tables. If a vector table is migrated into `public` (or via
+//     ADMIN_DATABASE_URL without default privileges), pass Schema: "public" and
 //     explicitly grant read access to `knubase_user_sql` in your migration:
 //     `GRANT SELECT ON TABLE public.<table_name> TO knubase_user_sql;`
 type VectorSearchRequest struct {
 	// Schema is the PostgreSQL schema containing Table ("app", "public", or "api").
-	// Defaults to "public" on the server when empty; prefer "app" for tenant vector tables.
+	// Defaults to "app" when empty.
 	Schema      string    `json:"schema,omitempty"`
 	Table       string    `json:"table"`
 	Column      string    `json:"column"`
@@ -191,6 +192,10 @@ func (c *Client) VectorSearch(ctx context.Context, searchReq VectorSearchRequest
 	}
 	if m := strings.ToLower(strings.TrimSpace(searchReq.Metric)); m != "" && m != "cosine" && m != "l2" && m != "ip" {
 		return nil, fmt.Errorf("%w: invalid metric %q (allowed: cosine, l2, ip)", ErrInvalidConfig, searchReq.Metric)
+	}
+
+	if strings.TrimSpace(searchReq.Schema) == "" {
+		searchReq.Schema = "app"
 	}
 
 	encoded, err := json.Marshal(searchReq)

@@ -174,21 +174,39 @@ func SQLCipherInitPragmas(dek32Bytes []byte) ([]string, error) {
 	}, nil
 }
 
+// SQLCipherDatabaseMarkers carries the source SQLite header pragmas
+// (`PRAGMA user_version` and `PRAGMA application_id`) that `sqlcipher_export()`
+// does not copy automatically and that must be preserved across key rotation (L33).
+type SQLCipherDatabaseMarkers struct {
+	UserVersion   int32
+	ApplicationID int32
+}
+
 // SQLCipherCrashSafeRotateSQL emits a power-loss-safe SQLCipher key rotation script using
-// ATTACH DATABASE + sqlcipher_export('rekeyed') + DETACH DATABASE, explicitly avoiding
+// ATTACH DATABASE + sqlcipher_export('rekeyed') + explicit PRAGMA rekeyed.user_version &
+// PRAGMA rekeyed.application_id preservation + DETACH DATABASE (L33), explicitly avoiding
 // in-place PRAGMA rekey which can corrupt the database on power loss.
-func SQLCipherCrashSafeRotateSQL(newFilePath string, newDEK32Bytes []byte) (string, error) {
+func SQLCipherCrashSafeRotateSQL(newFilePath string, newDEK32Bytes []byte, markers ...SQLCipherDatabaseMarkers) (string, error) {
 	if newFilePath == "" || hasControlChars(newFilePath) || strings.TrimSpace(newFilePath) != newFilePath {
 		return "", fmt.Errorf("%w: %q", ErrInvalidSQLCipherPath, newFilePath)
+	}
+	if len(markers) > 1 {
+		return "", fmt.Errorf("%w: at most one SQLCipherDatabaseMarkers argument is allowed", ErrInvalidConfig)
 	}
 	hexKey, err := validateDEK32(newDEK32Bytes)
 	if err != nil {
 		return "", err
 	}
+	var m SQLCipherDatabaseMarkers
+	if len(markers) == 1 {
+		m = markers[0]
+	}
 	escapedPath := strings.ReplaceAll(newFilePath, "'", "''")
 	return strings.Join([]string{
 		fmt.Sprintf(`ATTACH DATABASE '%s' AS rekeyed KEY "x'%s'";`, escapedPath, hexKey),
 		"SELECT sqlcipher_export('rekeyed');",
+		fmt.Sprintf("PRAGMA rekeyed.user_version = %d;", m.UserVersion),
+		fmt.Sprintf("PRAGMA rekeyed.application_id = %d;", m.ApplicationID),
 		"DETACH DATABASE rekeyed;",
 	}, "\n"), nil
 }

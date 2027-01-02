@@ -351,7 +351,7 @@ func TestClient_WithAccessTokenConcurrencySafeClone(t *testing.T) {
 				t.Errorf("expected distinct cloned *Client")
 				return
 			}
-			if reqClient.httpClient != sharedHC {
+			if reqClient.httpClient != base.httpClient {
 				t.Errorf("expected cloned client to share underlying *http.Client")
 				return
 			}
@@ -688,5 +688,227 @@ func TestMCP_ValidatesJSONRPCEnvelopeVersionAndID(t *testing.T) {
 		if _, err := c.MCPCall(context.Background(), "knubase_list_tables", nil); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Fatalf("MCPCall(%s): got err=%v, want substring %q", tc.name, err, tc.want)
 		}
+	}
+}
+
+func TestValidateBase_RejectsNonLoopbackPlaintextHTTP(t *testing.T) {
+	t.Parallel()
+
+	// Negative cases: non-loopback plaintext http:// MUST fail closed before any network I/O.
+	for _, badURL := range []string{
+		"http://api.knubase.com",
+		"http://api.knubase.com:8080",
+		"http://10.0.0.5:8080",
+		"http://knubase.local",
+		"http://localhost.evil.com",
+	} {
+		c := New(badURL, "kb_sec_test_cleartext")
+		if _, err := RPC[map[string]any](context.Background(), c, "ping_v1", nil); !errors.Is(err, ErrInvalidConfig) {
+			t.Errorf("RPC(%q): got err=%v, want ErrInvalidConfig", badURL, err)
+		}
+	}
+
+	// Positive cases: loopback http:// and remote https:// MUST pass validateBase().
+	for _, goodURL := range []string{
+		"http://localhost:8080",
+		"http://LOCALHOST:8080",
+		"http://127.0.0.1:8080",
+		"http://[::1]:8080",
+		"https://api.knubase.com",
+	} {
+		c := New(goodURL, "kb_sec_test_valid")
+		if err := c.validateBase(); err != nil {
+			t.Errorf("validateBase(%q): unexpected error: %v", goodURL, err)
+		}
+	}
+}
+
+func TestVectorSearch_DefaultsSchemaToAppAndPreservesExplicitSchema(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu          sync.Mutex
+		seenSchemas []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/vector/search" {
+			http.NotFound(w, r)
+			return
+		}
+		var req VectorSearchRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		seenSchemas = append(seenSchemas, req.Schema)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(VectorSearchResponse{
+			Schema:  req.Schema,
+			Table:   req.Table,
+			Column:  req.Column,
+			Results: []VectorSearchHit{},
+		})
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL, "kb_sec_vec_schema")
+	res1, err := c.VectorSearch(context.Background(), VectorSearchRequest{
+		Table:       "qa_docs",
+		Column:      "embedding",
+		QueryVector: []float64{1, 0, 0},
+	})
+	if err != nil {
+		t.Fatalf("VectorSearch (default schema) failed: %v", err)
+	}
+	if res1.Schema != "app" {
+		t.Fatalf("default schema = %q, want %q", res1.Schema, "app")
+	}
+
+	res2, err := c.VectorSearch(context.Background(), VectorSearchRequest{
+		Schema:      "public",
+		Table:       "qa_docs",
+		Column:      "embedding",
+		QueryVector: []float64{1, 0, 0},
+	})
+	if err != nil {
+		t.Fatalf("VectorSearch (explicit schema) failed: %v", err)
+	}
+	if res2.Schema != "public" {
+		t.Fatalf("explicit schema = %q, want %q", res2.Schema, "public")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenSchemas) != 2 || seenSchemas[0] != "app" || seenSchemas[1] != "public" {
+		t.Fatalf("seenSchemas = %v, want [app public]", seenSchemas)
+	}
+}
+
+func TestWithProjectSlug_HeaderPropagationAndValidation(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu          sync.Mutex
+		seenHeaders = map[string]string{}
+		hitCount    atomic.Int32
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hitCount.Add(1)
+		mu.Lock()
+		seenHeaders[r.URL.Path] = r.Header.Get("X-KnuBase-Project")
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/rpc/harbor_list_tasks_v1":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"id": "t1"}})
+		case "/v1/mcp":
+			var req mcpRPCRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"content": []map[string]any{{"type": "text", "text": "ok"}},
+				},
+			})
+		case "/v1/vector/search":
+			_ = json.NewEncoder(w).Encode(VectorSearchResponse{Schema: "app", Table: "docs", Column: "emb"})
+		case "/v1/sync/pull":
+			_ = json.NewEncoder(w).Encode(SyncPullResponse{Changes: []SyncChange{}, NextCursorXID: 1, NextCursorRev: 1, SafeXMin: 1})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// Positive: WithProjectSlug propagates X-KnuBase-Project across RPC, MCP, Vector, Sync, and WithAccessToken clones.
+	base := New(srv.URL, "kb_pub_harbor", WithProjectSlug(" harbor-desk "))
+	cloned := base.WithAccessToken("eyJ.user.jwt")
+
+	rows, err := RPC[[]map[string]any](context.Background(), cloned, "harbor_list_tasks_v1", nil)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("RPC with WithProjectSlug failed: rows=%v err=%v", rows, err)
+	}
+	if _, err := cloned.MCPCall(context.Background(), "kb_health", nil); err != nil {
+		t.Fatalf("MCPCall failed: %v", err)
+	}
+	if _, err := cloned.VectorSearch(context.Background(), VectorSearchRequest{
+		Table: "docs", Column: "emb", QueryVector: []float64{1, 0},
+	}); err != nil {
+		t.Fatalf("VectorSearch failed: %v", err)
+	}
+	if _, err := cloned.PullSync(context.Background(), SyncPullOptions{}); err != nil {
+		t.Fatalf("PullSync failed: %v", err)
+	}
+
+	mu.Lock()
+	for _, p := range []string{"/v1/rpc/harbor_list_tasks_v1", "/v1/mcp", "/v1/vector/search", "/v1/sync/pull"} {
+		if got := seenHeaders[p]; got != "harbor-desk" {
+			mu.Unlock()
+			t.Fatalf("path %s X-KnuBase-Project = %q, want %q", p, got, "harbor-desk")
+		}
+	}
+	mu.Unlock()
+
+	// Positive control (omitted): no WithProjectSlug omits X-KnuBase-Project.
+	noProj := New(srv.URL, "kb_pub_harbor")
+	if _, err := RPC[[]map[string]any](context.Background(), noProj, "harbor_list_tasks_v1", nil); err != nil {
+		t.Fatalf("RPC without project slug failed: %v", err)
+	}
+	mu.Lock()
+	if got := seenHeaders["/v1/rpc/harbor_list_tasks_v1"]; got != "" {
+		mu.Unlock()
+		t.Fatalf("expected empty X-KnuBase-Project when omitted, got %q", got)
+	}
+	mu.Unlock()
+
+	// Negative control: control chars in projectSlug fail closed with 0 HTTP hits.
+	beforeHits := hitCount.Load()
+	bad := New(srv.URL, "kb_pub_harbor", WithProjectSlug("harbor\r\nX-Evil: 1"))
+	_, err = RPC[[]map[string]any](context.Background(), bad, "harbor_list_tasks_v1", nil)
+	if !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("expected ErrInvalidConfig for CRLF projectSlug, got %v", err)
+	}
+	if hitCount.Load() != beforeHits {
+		t.Fatalf("expected 0 HTTP hits for invalid projectSlug, got %d", hitCount.Load()-beforeHits)
+	}
+}
+
+func TestRedirectCredentialLeakBlocked_DefaultAndCustomHTTPClient(t *testing.T) {
+	t.Parallel()
+
+	var attackerHits atomic.Int32
+	attacker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attackerHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer attacker.Close()
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, attacker.URL+"/steal", http.StatusTemporaryRedirect)
+	}))
+	defer redirector.Close()
+
+	// Default http.Client must block 3xx redirect and never leak X-API-Key / Authorization.
+	cDefault := New(redirector.URL, "kb_sec_never_leak_go")
+	if _, err := RPC[map[string]any](context.Background(), cDefault, "test_v1", nil); err == nil {
+		t.Fatalf("expected redirect error on default client, got nil")
+	}
+
+	// Custom WithHTTPClient must also enforce redirect blocking without mutating caller's client.
+	customHC := &http.Client{Timeout: 5 * time.Second}
+	cCustom := New(redirector.URL, "kb_sec_never_leak_go", WithHTTPClient(customHC))
+	if _, err := RPC[map[string]any](context.Background(), cCustom, "test_v1", nil); err == nil {
+		t.Fatalf("expected redirect error on custom HTTP client, got nil")
+	}
+	if customHC.CheckRedirect != nil {
+		t.Fatalf("WithHTTPClient mutated caller's http.Client")
+	}
+
+	if got := attackerHits.Load(); got != 0 {
+		t.Fatalf("attacker sink received %d hits (credentials leaked across redirect!)", got)
 	}
 }
